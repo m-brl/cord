@@ -1,0 +1,19 @@
+//! Discord REST API client.
+//!
+//! [`HttpClient`] composes [`headers`], [`ratelimit`] and a [`transport`]; typed
+//! endpoints live in [`endpoints`] as thin `impl HttpClient` blocks, one file per area.
+
+pub mod client;
+pub mod endpoints;
+pub mod error;
+pub mod headers;
+pub mod ratelimit;
+pub mod route;
+pub mod transport;
+
+pub use client::{HttpClient, JsonBody};
+pub use endpoints::messages::{CreateMessage, GetMessages};
+pub use error::{Captcha, HttpError};
+pub use headers::DefaultHeaders;
+pub use route::{Method, Route};
+pub use transport::{HttpRequest, HttpResponse, HttpTransport, ReqwestTransport};

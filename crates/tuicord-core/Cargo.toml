@@ -1,0 +1,28 @@
+[package]
+name = "tuicord-core"
+description = "Discord client core: wires auth, identity, gateway, REST and cache together"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+tuicord-auth.workspace = true
+tuicord-cache.workspace = true
+tuicord-gateway.workspace = true
+tuicord-http.workspace = true
+tuicord-identity.workspace = true
+tuicord-model.workspace = true
+reqwest.workspace = true
+secrecy.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+async-trait.workspace = true
+serde_json.workspace = true
+tokio = { workspace = true, features = ["test-util"] }
+
+[lints]
+workspace = true
