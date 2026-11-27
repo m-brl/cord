@@ -25,9 +25,14 @@ pub enum GpgError {
     #[error("{0}")]
     Unlinked(&'static str),
 
-    /// Only a 1:1 DM has one recipient whose key to encrypt for.
-    #[error("only 1:1 DMs can be encrypted (the recipient must be one linked user)")]
-    NotADm,
+    /// Only DMs and group DMs have participants whose keys to encrypt for.
+    #[error("only DMs and group DMs can be encrypted")]
+    NotPrivate,
+
+    /// Nothing was sent because these participants have no key linked. Frontends can show
+    /// names instead of the ids.
+    #[error("keys are missing for {}", .0.iter().map(ToString::to_string).collect::<Vec<_>>().join(", "))]
+    MissingKeys(Vec<cord_model::Snowflake>),
 
     /// The armored message would not fit in a Discord message.
     #[error("encrypted message is {len} characters, more than the {max} Discord accepts")]

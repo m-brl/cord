@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use cord_core::cache::Cache;
 use cord_core::http::{GetMessages, Upload};
-use cord_core::model::{ChannelType, Snowflake, Status as Availability};
+use cord_core::model::{Snowflake, Status as Availability};
 use cord_core::{Client, CoreError};
 use cord_gpg::{DEFAULT_MAX_LEN, Fingerprint, GpgError, Protection, Revealed};
 
@@ -26,6 +26,9 @@ pub enum Outcome {
         result: Result<usize, CoreError>,
     },
     Sent,
+    /// Files to attach that the clipboard held (an image is saved as a file); empty if it
+    /// held nothing to attach.
+    Pasted(Vec<PathBuf>),
     /// The star was saved (or it was not: the error says so).
     StarSaved,
     GpgLinked {
@@ -126,7 +129,22 @@ pub async fn run(client: Arc<Client>, gpg: Gpg, effect: Effect) -> Outcome {
             Ok(()) => Outcome::GpgLinked { name, fingerprint },
             Err(error) => Outcome::Failed(CoreError::Task(format!("cannot link: {error}"))),
         },
+        Effect::PasteClipboard => match paste_clipboard().await {
+            Ok(files) => Outcome::Pasted(files),
+            Err(error) => Outcome::Failed(CoreError::Task(error)),
+        },
         Effect::Quit => Outcome::Opened,
+    }
+}
+
+/// The files the clipboard holds, or its image saved as a file.
+async fn paste_clipboard() -> Result<Vec<PathBuf>, String> {
+    match crate::clipboard::read().await? {
+        crate::clipboard::Content::Files(files) => Ok(files),
+        crate::clipboard::Content::Image(image) => {
+            crate::clipboard::save(&image).await.map(|path| vec![path])
+        }
+        crate::clipboard::Content::Nothing => Ok(Vec::new()),
     }
 }
 
@@ -150,24 +168,22 @@ async fn send(
             let to = cache
                 .channels()
                 .get(channel_id)
-                .filter(|channel| channel.kind == ChannelType::Dm)
-                .and_then(|channel| match channel.recipient_ids().as_slice() {
-                    [user] => Some(*user),
-                    _ => None,
-                });
+                .filter(|channel| channel.kind.is_private())
+                .map(|channel| channel.recipient_ids())
+                .unwrap_or_default();
             (to, cache.users().current_user_id())
         };
         protected = cord_gpg::protect(
             &gpg.store,
             &*gpg.cipher,
             protection,
-            to,
+            &to,
             me,
             text,
             DEFAULT_MAX_LEN,
         )
         .await
-        .map_err(|error| CoreError::Task(error.to_string()))?;
+        .map_err(|error| CoreError::Task(describe(client, error)))?;
         &protected
     };
     let mut files = Vec::with_capacity(attachments.len());
@@ -189,6 +205,27 @@ async fn send(
         }
     }
     .map(drop)
+}
+
+/// The error as shown to the user: users with no key are named rather than numbered.
+fn describe(client: &Client, error: GpgError) -> String {
+    let GpgError::MissingKeys(users) = error else {
+        return error.to_string();
+    };
+    let cache = client.cache().read();
+    let names: Vec<_> = users
+        .iter()
+        .map(|id| {
+            cache
+                .users()
+                .get(*id)
+                .map_or_else(|| id.to_string(), |user| user.display_name().to_owned())
+        })
+        .collect();
+    format!(
+        "not sent: some keys are missing, no key is linked to {}",
+        names.join(", ")
+    )
 }
 
 /// Messages kept on disk first (shown at once), then the guild subscription, the
@@ -233,6 +270,10 @@ pub fn apply(outcome: Outcome, state: &mut UiState, cache: &Cache) {
                 state.custom_status.as_deref(),
             ));
         }
+        Outcome::Pasted(files) if files.is_empty() => {
+            state.error("nothing to attach in the clipboard (no file or image)");
+        }
+        Outcome::Pasted(files) => crate::commands::attach_files(state, files),
         Outcome::GpgLinked { name, fingerprint } => {
             state.info(format!("linked {name} to key {fingerprint}"));
         }
@@ -364,6 +405,35 @@ mod tests {
         assert_eq!(state.attachments, [PathBuf::from("/tmp/a.txt")]);
         assert_eq!(state.reply_to, Some(Snowflake(7)));
         assert!(matches!(state.status, Some(crate::state::Status::Error(_))));
+    }
+
+    #[test]
+    fn pasted_files_are_attached() {
+        let dir = std::env::temp_dir().join(format!("cord-pasted-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("photo.png");
+        std::fs::write(&file, "x").unwrap();
+
+        let cache = cache();
+        let mut state = UiState::default();
+        apply(Outcome::Pasted(Vec::new()), &mut state, &cache);
+        assert!(state.attachments.is_empty());
+        assert!(matches!(state.status, Some(crate::state::Status::Error(_))));
+
+        apply(Outcome::Pasted(vec![file.clone()]), &mut state, &cache);
+        assert_eq!(state.attachments, std::slice::from_ref(&file));
+        assert!(matches!(state.status, Some(crate::state::Status::Info(_))));
+
+        // A missing file is reported, the others are still attached.
+        let missing = dir.join("gone.png");
+        apply(
+            Outcome::Pasted(vec![missing, file.clone()]),
+            &mut state,
+            &cache,
+        );
+        assert_eq!(state.attachments, [file.clone(), file]);
+        assert!(matches!(state.status, Some(crate::state::Status::Error(_))));
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     fn revealed(authorship: cord_gpg::Authorship) -> Result<Revealed, GpgError> {

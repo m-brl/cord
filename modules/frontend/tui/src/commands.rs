@@ -7,6 +7,7 @@ use cord_core::model::{ChannelType, Snowflake, Status as Availability};
 use cord_gpg::Fingerprint;
 
 use crate::action::Effect;
+use crate::members;
 use crate::sidebar::{self, Entry};
 use crate::state::UiState;
 
@@ -92,8 +93,8 @@ pub const ALL: &[Command] = &[
         kind: Kind::Gpg,
         name: "gpg",
         aliases: &[],
-        args: "link [me] <fingerprint>",
-        summary: "link the key to the selected DM's user (or to yourself with `me`)",
+        args: "link [me|<name>] <fingerprint>",
+        summary: "link a key to a member of the open channel (M lists them), to yourself with `me`, or to the selected DM's user",
     },
     Command {
         kind: Kind::Sign,
@@ -107,7 +108,7 @@ pub const ALL: &[Command] = &[
         name: "encrypt",
         aliases: &["enc"],
         args: "",
-        summary: "encrypt the next message for this DM's user and you (again to undo)",
+        summary: "encrypt the next message for this DM or group's members and you (again to undo)",
     },
     Command {
         kind: Kind::Quit,
@@ -298,33 +299,43 @@ fn protect(state: &mut UiState, argument: &str, what: Protect) {
     state.info(message);
 }
 
-/// `:gpg link [me] <fingerprint>` links a key of the local keyring to the user of the DM
-/// under the sidebar cursor, or to yourself with `me` (so that sent messages stay readable).
+/// `:gpg link [me|<name>] <fingerprint>` links a key of the local keyring to a user:
+/// yourself with `me` (so that sent messages stay readable), a member of the open channel
+/// by `<name>` (`M` lists them), or, with neither, the user of the DM under the sidebar
+/// cursor. The fingerprint may be spaced, as `gpg --fingerprint` prints it.
 fn gpg(state: &mut UiState, argument: &str, cache: &Cache) -> Option<Effect> {
-    const USAGE: &str = "usage: :gpg link [me] <fingerprint>";
+    const USAGE: &str = "usage: :gpg link [me|<name>] <fingerprint>";
     let (subcommand, rest) = split(argument);
-    if subcommand != "link" {
+    if subcommand != "link" || rest.is_empty() {
         state.error(USAGE);
         return None;
     }
     let (first, after) = split(rest);
-    let (myself, raw) = if first.eq_ignore_ascii_case("me") {
-        (true, after)
+    // What is left of the line is the fingerprint, once the name (if any) is taken off.
+    let (who, raw) = if first.eq_ignore_ascii_case("me") {
+        (Who::Me, after.to_owned())
+    } else if rest.parse::<Fingerprint>().is_ok() {
+        (Who::SelectedDm, rest.to_owned())
     } else {
-        (false, rest)
+        // The name may hold spaces: the first split whose rest is a fingerprint wins.
+        let words: Vec<_> = rest.split_whitespace().collect();
+        let named = (1..words.len())
+            .map(|i| (words[..i].join(" "), words[i..].join(" ")))
+            .find(|(_, raw)| raw.parse::<Fingerprint>().is_ok());
+        match named {
+            Some((name, raw)) => (Who::Named(name), raw),
+            None => (Who::SelectedDm, rest.to_owned()),
+        }
     };
-    if raw.is_empty() {
-        state.error(USAGE);
-        return None;
-    }
-    let target = if myself {
-        cache
+    let own = state.presence.unwrap_or(Availability::Online);
+    let target = match &who {
+        Who::Me => cache
             .users()
             .current_user()
             .map(|me| (me.id, "yourself".to_owned()))
-            .ok_or_else(|| "not connected yet".to_owned())
-    } else {
-        selected_dm_user(state, cache)
+            .ok_or_else(|| "not connected yet".to_owned()),
+        Who::Named(name) => members::find(cache, state.current, own, name),
+        Who::SelectedDm => selected_dm_user(state, cache),
     };
     let (user_id, name) = match target {
         Ok(target) => target,
@@ -333,7 +344,6 @@ fn gpg(state: &mut UiState, argument: &str, cache: &Cache) -> Option<Effect> {
             return None;
         }
     };
-    // The spaced form `gpg --fingerprint` prints is accepted.
     match raw.parse::<Fingerprint>() {
         Ok(fingerprint) => Some(Effect::GpgLink {
             user_id,
@@ -345,6 +355,13 @@ fn gpg(state: &mut UiState, argument: &str, cache: &Cache) -> Option<Effect> {
             None
         }
     }
+}
+
+/// Whom `:gpg link` is about.
+enum Who {
+    Me,
+    Named(String),
+    SelectedDm,
 }
 
 /// The user and display name of the 1:1 DM under the sidebar cursor; the error says what
@@ -380,14 +397,34 @@ fn attach(state: &mut UiState, argument: &str) {
         state.error("usage: :attach <path>");
         return;
     }
-    let path = expand_home(argument);
-    match std::fs::metadata(&path) {
-        Ok(meta) if meta.is_file() => {
-            state.info(format!("attached {}", path.display()));
-            state.attachments.push(path);
+    attach_files(state, vec![expand_home(argument)]);
+}
+
+/// Attaches the files that exist, and says which ones could not be.
+pub fn attach_files(state: &mut UiState, paths: Vec<PathBuf>) {
+    let mut errors = Vec::new();
+    let mut added = 0;
+    let mut last = String::new();
+    for path in paths {
+        match std::fs::metadata(&path) {
+            Ok(meta) if meta.is_file() => {
+                last = path
+                    .file_name()
+                    .map_or_else(|| path.to_string_lossy(), |name| name.to_string_lossy())
+                    .into_owned();
+                state.attachments.push(path);
+                added += 1;
+            }
+            Ok(_) => errors.push(format!("not a file: {}", path.display())),
+            Err(error) => errors.push(format!("cannot attach {}: {error}", path.display())),
         }
-        Ok(_) => state.error(format!("not a file: {}", path.display())),
-        Err(error) => state.error(format!("cannot attach {}: {error}", path.display())),
+    }
+    if !errors.is_empty() {
+        state.error(errors.join("; "));
+    } else if added == 1 {
+        state.info(format!("attached {last} (:detach to remove)"));
+    } else if added > 1 {
+        state.info(format!("attached {added} files (:detach all to remove)"));
     }
 }
 
@@ -515,6 +552,48 @@ mod tests {
         );
         assert!(
             matches!(&state.status, Some(crate::state::Status::Error(t)) if t.contains("not connected"))
+        );
+    }
+
+    #[test]
+    fn gpg_link_by_name_targets_a_member_of_the_open_channel() {
+        use crate::test_support::{DM, cache};
+        let cache = cache();
+        let mut state = UiState::default();
+        state.open(DM);
+
+        let spaced = "5F2A 0000 1111 2222 3333  4444 5555 6666 7777 ABCD";
+        for line in [
+            format!("gpg link friend {FPR}"),
+            format!("gpg link @Friend {spaced}"),
+        ] {
+            assert_eq!(
+                run(&line, &mut state, &cache),
+                Some(Effect::GpgLink {
+                    user_id: Snowflake(2),
+                    name: "Friend".to_owned(),
+                    fingerprint: FPR.parse().unwrap(),
+                }),
+                "{line}"
+            );
+        }
+
+        assert_eq!(
+            run(&format!("gpg link nobody {FPR}"), &mut state, &cache),
+            None
+        );
+        assert!(
+            matches!(&state.status, Some(crate::state::Status::Error(t)) if t.contains("nobody"))
+        );
+
+        // No channel open: nowhere to look the name up.
+        let mut closed = UiState::default();
+        assert_eq!(
+            run(&format!("gpg link friend {FPR}"), &mut closed, &cache),
+            None
+        );
+        assert!(
+            matches!(&closed.status, Some(crate::state::Status::Error(t)) if t.contains("open the channel"))
         );
     }
 

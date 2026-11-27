@@ -22,6 +22,7 @@ pub fn decode(name: &str, raw: Box<RawValue>) -> Event {
         "GUILD_UPDATE" => parse(&raw).map(Event::GuildUpdate),
         "GUILD_DELETE" => parse(&raw).map(Event::GuildDelete),
         "GUILD_MEMBER_UPDATE" => parse(&raw).map(Event::GuildMemberUpdate),
+        "GUILD_MEMBER_LIST_UPDATE" => parse(&raw).map(Event::GuildMemberListUpdate),
         "CHANNEL_CREATE" => parse(&raw).map(Event::ChannelCreate),
         "CHANNEL_UPDATE" => parse(&raw).map(Event::ChannelUpdate),
         "CHANNEL_DELETE" => parse(&raw).map(Event::ChannelDelete),

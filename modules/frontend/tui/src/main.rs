@@ -15,6 +15,7 @@
 
 mod action;
 mod app;
+mod clipboard;
 mod commands;
 mod complete;
 mod events;
@@ -23,6 +24,7 @@ mod gpg;
 mod help;
 mod keymap;
 mod logging;
+mod members;
 mod search;
 mod sidebar;
 mod state;
@@ -86,6 +88,8 @@ async fn main() -> ExitCode {
 
     let mut app = App::new(client, events, gpg);
     let mut terminal = ratatui::init();
+    // Pastes arrive as one event, not as typed keys: an empty one means an image.
+    let _ = crossterm::execute!(std::io::stdout(), crossterm::event::EnableBracketedPaste);
     // Lets terminals that support it report Shift+Enter apart from Enter.
     let enhanced = crossterm::terminal::supports_keyboard_enhancement().unwrap_or(false);
     if enhanced {
@@ -103,6 +107,7 @@ async fn main() -> ExitCode {
             crossterm::event::PopKeyboardEnhancementFlags
         );
     }
+    let _ = crossterm::execute!(std::io::stdout(), crossterm::event::DisableBracketedPaste);
     ratatui::restore();
 
     if let Some(message) = &exit.message {

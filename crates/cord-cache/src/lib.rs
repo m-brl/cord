@@ -14,7 +14,8 @@ pub use cache::Cache;
 use cord_model::Event;
 pub use disk::{DiskError, MessageDb};
 pub use store::{
-    ChannelStore, GuildStore, MemberStore, MessageStore, PresenceStore, ReadStateStore, UserStore,
+    ChannelStore, GuildStore, MemberList, MemberListStore, MemberStore, MessageStore,
+    PresenceStore, ReadStateStore, UserStore,
 };
 
 /// Updates state from a gateway event. Events that do not concern the implementor are

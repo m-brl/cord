@@ -65,6 +65,7 @@ fn normal(state: &UiState, code: KeyCode, ctrl: bool) -> Option<Action> {
         KeyCode::Tab | KeyCode::BackTab => Action::ToggleFocus,
         KeyCode::Char('i' | 'a') => Action::Insert,
         KeyCode::Char('s') => Action::Select,
+        KeyCode::Char('M') => Action::ToggleMembers,
         KeyCode::Esc => Action::Cancel,
         KeyCode::Char(':') => Action::Command,
         KeyCode::Char('/') => Action::Search,
@@ -86,6 +87,7 @@ fn editing(mode: Mode, key: KeyEvent) -> Option<Action> {
         KeyCode::Char('j') if ctrl && mode == Mode::Insert => Action::Newline,
         KeyCode::Enter => Action::Submit,
         KeyCode::Delete if ctrl => Action::DeleteWord,
+        KeyCode::Char('v') if ctrl && mode == Mode::Insert => Action::PasteClipboard,
         KeyCode::Tab if mode == Mode::Command => Action::Complete,
         KeyCode::Tab | KeyCode::Down if mode == Mode::Search => Action::Down,
         KeyCode::BackTab | KeyCode::Up if mode == Mode::Search => Action::Up,
@@ -124,6 +126,7 @@ mod tests {
         assert_eq!(map(key(KeyCode::Tab)), Some(Action::ToggleFocus));
         assert_eq!(map(key(KeyCode::Char('i'))), Some(Action::Insert));
         assert_eq!(map(key(KeyCode::Char('s'))), Some(Action::Select));
+        assert_eq!(map(key(KeyCode::Char('M'))), Some(Action::ToggleMembers));
         assert_eq!(map(key(KeyCode::Char(':'))), Some(Action::Command));
         assert_eq!(map(key(KeyCode::Char('/'))), Some(Action::Search));
         assert_eq!(map(ctrl('d')), Some(Action::HalfPageDown));
@@ -181,6 +184,20 @@ mod tests {
             let ctrl_delete = KeyEvent::new(KeyCode::Delete, KeyModifiers::CONTROL);
             assert_eq!(map(&state, ctrl_delete), Some(Action::DeleteWord));
         }
+    }
+
+    #[test]
+    fn ctrl_v_pastes_an_image_in_insert_mode_only() {
+        let insert = UiState {
+            mode: Mode::Insert,
+            ..UiState::default()
+        };
+        assert_eq!(map(&insert, ctrl('v')), Some(Action::PasteClipboard));
+        let command = UiState {
+            mode: Mode::Command,
+            ..UiState::default()
+        };
+        assert_eq!(map(&command, ctrl('v')), None);
     }
 
     #[test]

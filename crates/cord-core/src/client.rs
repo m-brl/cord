@@ -241,6 +241,12 @@ impl Client {
         guild_id: Snowflake,
         channel_ids: &[Snowflake],
     ) -> Result<(), CoreError> {
+        {
+            let mut cache = self.cache.write();
+            for channel_id in channel_ids {
+                cache.member_lists_mut().expect(guild_id, *channel_id);
+            }
+        }
         let subscription = GuildSubscription {
             typing: Some(true),
             activities: Some(true),

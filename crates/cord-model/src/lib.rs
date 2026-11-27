@@ -7,6 +7,7 @@ pub mod channel;
 pub mod event;
 pub mod guild;
 pub mod member;
+pub mod member_list;
 pub mod message;
 pub mod presence;
 pub mod read_state;
@@ -19,6 +20,9 @@ pub use channel::{Channel, ChannelType, PermissionOverwrite, ThreadMember};
 pub use event::{Event, Ready, ReadySupplemental};
 pub use guild::Guild;
 pub use member::Member;
+pub use member_list::{
+    GuildMemberListUpdate, ListedMember, MemberListGroup, MemberListItem, MemberListOp,
+};
 pub use message::{Attachment, Embed, Message, MessageReference, PartialMessage};
 pub use presence::{Activity, Presence, PresenceUser, Status};
 pub use read_state::ReadStateEntry;

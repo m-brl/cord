@@ -1,8 +1,8 @@
 use cord_model::{Event, Snowflake};
 
 use crate::{
-    ApplyEvent, ChannelStore, GuildStore, MemberStore, MessageStore, PresenceStore, ReadStateStore,
-    UserStore,
+    ApplyEvent, ChannelStore, GuildStore, MemberListStore, MemberStore, MessageStore,
+    PresenceStore, ReadStateStore, UserStore,
 };
 
 /// All stores. Dispatches events to each and answers cross-store queries.
@@ -12,6 +12,7 @@ pub struct Cache {
     channels: ChannelStore,
     users: UserStore,
     members: MemberStore,
+    member_lists: MemberListStore,
     messages: MessageStore,
     read_states: ReadStateStore,
     presences: PresenceStore,
@@ -44,6 +45,15 @@ impl Cache {
 
     pub fn members(&self) -> &MemberStore {
         &self.members
+    }
+
+    pub fn member_lists(&self) -> &MemberListStore {
+        &self.member_lists
+    }
+
+    /// For noting which channel a member list was asked for.
+    pub fn member_lists_mut(&mut self) -> &mut MemberListStore {
+        &mut self.member_lists
     }
 
     pub fn messages(&self) -> &MessageStore {
@@ -92,6 +102,7 @@ impl ApplyEvent for Cache {
         self.channels.apply(event);
         self.users.apply(event);
         self.members.apply(event);
+        self.member_lists.apply(event);
         self.messages.apply(event);
         self.read_states.apply(event);
         self.presences.apply(event);

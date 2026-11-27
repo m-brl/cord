@@ -54,6 +54,10 @@ pub enum Action {
     Complete,
     ShowHelp,
     CloseHelp,
+    /// `M`: shows or hides the members of the open channel.
+    ToggleMembers,
+    /// Ctrl+V: attaches the files or the image of the clipboard.
+    PasteClipboard,
 }
 
 /// Work for the network, run outside of the UI loop.
@@ -73,6 +77,8 @@ pub enum Effect {
         /// Signed and/or encrypted, if asked for.
         protection: Protection,
     },
+    /// Reads the clipboard for files or an image, to attach them.
+    PasteClipboard,
     /// Opens an armored message (decrypts it, checks its signature) written by `author`.
     Reveal {
         message_id: Snowflake,
@@ -138,14 +144,23 @@ pub fn apply(action: Action, state: &mut UiState, cache: &Cache) -> Option<Effec
             state.search.take();
             state.search_selected = 0;
         }
+        // Escape in normal mode first closes the members panel.
+        Action::Cancel if state.mode == Mode::Normal && state.members_open => {
+            state.members_open = false;
+        }
         Action::Cancel => {
-            // Escape in normal mode drops the reply that was being prepared.
+            // Then it drops the reply that was being prepared.
             if state.mode == Mode::Normal {
                 state.reply_to = None;
             }
             state.selected = None;
             state.mode = Mode::Normal;
         }
+        Action::ToggleMembers if state.current.is_some() => {
+            state.members_open = !state.members_open;
+        }
+        Action::ToggleMembers => state.error("open a channel first"),
+        Action::PasteClipboard => return paste_clipboard(state),
         Action::ShowHelp => state.open_help(),
         Action::CloseHelp => {}
         Action::Complete if state.mode == Mode::Command => {
@@ -206,6 +221,51 @@ fn help_action(action: Action, state: &mut UiState) -> Option<Effect> {
         _ => {}
     }
     None
+}
+
+/// What a terminal paste does. Text goes into the field being edited. An empty paste is
+/// what terminals send when the clipboard holds no text, so it means files or an image;
+/// a paste that is only `file://` links (a dropped file) attaches those files.
+pub fn paste(text: &str, state: &mut UiState) -> Option<Effect> {
+    if text.trim().is_empty() {
+        return paste_clipboard(state);
+    }
+    let files = crate::clipboard::parse_file_uris(text);
+    if !files.is_empty() && matches!(state.mode, Mode::Normal | Mode::Insert) && !state.help_open {
+        if state.current.is_none() {
+            state.error("open a channel first");
+        } else {
+            commands::attach_files(state, files);
+        }
+        return None;
+    }
+    let text = text.replace("\r\n", "\n").replace('\r', "\n");
+    match state.mode {
+        Mode::Insert => text.chars().for_each(|c| state.input.insert(c)),
+        // These are one-line fields.
+        Mode::Command | Mode::Search => {
+            let editor = editor(state);
+            text.chars()
+                .map(|c| if c == '\n' { ' ' } else { c })
+                .for_each(|c| editor.insert(c));
+            state.search_selected = 0;
+        }
+        Mode::Normal | Mode::Select => {}
+    }
+    None
+}
+
+/// Asks for the files or the image of the clipboard, to go with the next message.
+fn paste_clipboard(state: &mut UiState) -> Option<Effect> {
+    if !matches!(state.mode, Mode::Normal | Mode::Insert) || state.help_open {
+        return None;
+    }
+    if state.current.is_none() {
+        state.error("open a channel first");
+        return None;
+    }
+    state.info("reading the clipboard…");
+    Some(Effect::PasteClipboard)
 }
 
 /// The field typed into in the current mode.
@@ -422,6 +482,33 @@ mod tests {
     use crate::test_support::{DM, GENERAL, GUILD, cache, message};
 
     #[test]
+    fn members_panel_toggles_and_escape_closes_it_before_the_reply() {
+        let cache = cache();
+        let mut state = UiState::default();
+        apply(Action::ToggleMembers, &mut state, &cache);
+        assert!(!state.members_open, "no channel open");
+        assert!(matches!(state.status, Some(crate::state::Status::Error(_))));
+
+        state.open(GENERAL);
+        state.reply_to = Some(Snowflake(7));
+        apply(Action::ToggleMembers, &mut state, &cache);
+        assert!(state.members_open);
+        apply(Action::Cancel, &mut state, &cache);
+        assert!(!state.members_open);
+        assert_eq!(
+            state.reply_to,
+            Some(Snowflake(7)),
+            "first Esc only closed it"
+        );
+        apply(Action::Cancel, &mut state, &cache);
+        assert_eq!(state.reply_to, None);
+
+        apply(Action::ToggleMembers, &mut state, &cache);
+        apply(Action::ToggleMembers, &mut state, &cache);
+        assert!(!state.members_open);
+    }
+
+    #[test]
     fn search_opens_a_channel_or_a_guild() {
         let cache = cache();
         let mut state = UiState::default();
@@ -501,6 +588,64 @@ mod tests {
         );
         assert!(state.input.is_empty());
         assert_eq!(state.mode, Mode::Insert, "stays in insert mode");
+    }
+
+    #[test]
+    fn empty_paste_asks_for_the_clipboard_image() {
+        let mut state = UiState::default();
+        assert_eq!(paste("", &mut state), None, "no channel open");
+        assert!(matches!(state.status, Some(crate::state::Status::Error(_))));
+
+        state.open(DM);
+        state.mode = Mode::Insert;
+        assert_eq!(paste("", &mut state), Some(Effect::PasteClipboard));
+        assert_eq!(paste(" \n", &mut state), Some(Effect::PasteClipboard));
+        assert_eq!(
+            apply(Action::PasteClipboard, &mut state, &cache()),
+            Some(Effect::PasteClipboard)
+        );
+        state.mode = Mode::Command;
+        assert_eq!(paste("", &mut state), None, "only while writing a message");
+    }
+
+    #[test]
+    fn pasted_file_links_are_attached() {
+        let dir = std::env::temp_dir().join(format!("cord-paste-links-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("my photo.png");
+        std::fs::write(&file, "x").unwrap();
+        let link = format!("file://{}", file.to_string_lossy().replace(' ', "%20"));
+
+        let mut state = UiState::default();
+        state.open(DM);
+        state.mode = Mode::Insert;
+        assert_eq!(paste(&format!("{link}\n"), &mut state), None);
+        assert_eq!(state.attachments, [file]);
+        assert!(state.input.is_empty(), "the link is not typed");
+
+        // Typing the link in a command is plain text.
+        state.mode = Mode::Command;
+        paste(&link, &mut state);
+        assert_eq!(state.attachments.len(), 1);
+        assert_eq!(state.command.text(), link);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn pasted_text_is_inserted_where_the_cursor_is() {
+        let mut state = UiState::default();
+        state.open(DM);
+        state.mode = Mode::Insert;
+        assert_eq!(paste("a\r\nb", &mut state), None);
+        assert_eq!(state.input.text(), "a\nb", "a paste does not send");
+
+        state.mode = Mode::Command;
+        paste("help\nme", &mut state);
+        assert_eq!(state.command.text(), "help me");
+
+        state.mode = Mode::Normal;
+        paste("x", &mut state);
+        assert_eq!(state.input.text(), "a\nb");
     }
 
     #[test]

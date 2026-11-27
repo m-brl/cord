@@ -71,6 +71,7 @@ impl App {
     /// Stops pending tasks, then closes the session.
     pub async fn shutdown(mut self) -> Result<(), String> {
         self.tasks.shutdown().await;
+        crate::clipboard::cleanup();
         let client =
             Arc::try_unwrap(self.client).map_err(|_| "the client is still in use".to_owned())?;
         client.shutdown().await.map_err(|error| error.to_string())
@@ -93,6 +94,10 @@ impl App {
             None => return Some(Exit::success()),
             Some(Err(error)) => return Some(Exit::failure(format!("cannot read keys: {error}"))),
             Some(Ok(TermEvent::Key(key))) if key.kind != KeyEventKind::Release => key,
+            Some(Ok(TermEvent::Paste(text))) => {
+                let effect = action::paste(&text, &mut self.state);
+                return self.run_effect(effect);
+            }
             // Resizes and the rest only need a redraw.
             Some(Ok(_)) => return None,
         };
@@ -106,6 +111,10 @@ impl App {
                 }
             }
         };
+        self.run_effect(effect)
+    }
+
+    fn run_effect(&mut self, effect: Option<Effect>) -> Option<Exit> {
         match effect {
             Some(Effect::Quit) => Some(Exit::success()),
             Some(effect) => {

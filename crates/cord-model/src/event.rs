@@ -9,8 +9,8 @@ use serde_json::value::RawValue;
 use crate::read_state::deserialize_read_states;
 use crate::serde_util::null_as_default;
 use crate::{
-    Channel, Guild, Member, Message, PartialMessage, Presence, ReadStateEntry, Snowflake, User,
-    channel::ThreadMember,
+    Channel, Guild, GuildMemberListUpdate, Member, Message, PartialMessage, Presence,
+    ReadStateEntry, Snowflake, User, channel::ThreadMember,
 };
 
 /// A dispatch event received from the gateway.
@@ -25,6 +25,8 @@ pub enum Event {
     GuildUpdate(Box<Guild>),
     GuildDelete(GuildDelete),
     GuildMemberUpdate(Box<Member>),
+    /// A change of the member list of the channel the client subscribed to.
+    GuildMemberListUpdate(Box<GuildMemberListUpdate>),
 
     ChannelCreate(Box<Channel>),
     ChannelUpdate(Box<Channel>),
@@ -65,6 +67,7 @@ impl Event {
             Self::GuildUpdate(_) => "GUILD_UPDATE",
             Self::GuildDelete(_) => "GUILD_DELETE",
             Self::GuildMemberUpdate(_) => "GUILD_MEMBER_UPDATE",
+            Self::GuildMemberListUpdate(_) => "GUILD_MEMBER_LIST_UPDATE",
             Self::ChannelCreate(_) => "CHANNEL_CREATE",
             Self::ChannelUpdate(_) => "CHANNEL_UPDATE",
             Self::ChannelDelete(_) => "CHANNEL_DELETE",

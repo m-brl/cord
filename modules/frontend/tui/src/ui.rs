@@ -9,6 +9,7 @@ use ratatui::widgets::{Block, Clear, List, ListItem, ListState, Paragraph, Wrap}
 
 use crate::format;
 use crate::help;
+use crate::members::{self, Row};
 use crate::sidebar::{self, Entry, Marker};
 use crate::state::{Focus, History, Mode, Status, UiState, Viewport};
 
@@ -16,6 +17,11 @@ const SIDEBAR_WIDTH: u16 = 28;
 const ACCENT: Color = Color::Cyan;
 const MAX_INPUT_LINES: usize = 8;
 const MAX_COMPLETIONS: u16 = 10;
+/// Size limits of the members window.
+const MEMBERS_MIN_WIDTH: u16 = 20;
+const MEMBERS_MAX_WIDTH: u16 = 36;
+/// Rows kept free under the members window.
+const MEMBERS_BOTTOM_MARGIN: u16 = 3;
 const SELECTED_BG: Color = Color::Indexed(236);
 /// Longest preview of the message being answered, in the input title.
 const REPLY_PREVIEW: usize = 40;
@@ -42,6 +48,9 @@ pub fn draw(frame: &mut Frame<'_>, state: &UiState, cache: &Cache) -> Viewport {
     draw_status(frame, status, state);
     draw_completions(frame, main, status, state);
     draw_search_results(frame, main, status, state, cache);
+    if state.members_open {
+        draw_members(frame, frame.area(), state, cache);
+    }
     if state.help_open {
         draw_help(frame, frame.area(), state);
     }
@@ -287,7 +296,7 @@ fn draw_input(frame: &mut Frame<'_>, area: Rect, state: &UiState, cache: &Cache)
     frame.render_widget(block, area);
     if state.input.is_empty() && !insert {
         let hint = if state.current.is_some() {
-            "i to write"
+            "i to write · M members · ? help"
         } else {
             ""
         };
@@ -368,6 +377,47 @@ fn draw_search_results(
 }
 
 /// The help panel, centered over the whole screen.
+/// The members of the open channel, in a small window over the top right corner.
+fn draw_members(frame: &mut Frame<'_>, screen: Rect, state: &UiState, cache: &Cache) {
+    let Some(channel_id) = state.current else {
+        return;
+    };
+    let own = state.presence.unwrap_or(cord_core::model::Status::Online);
+    let rows = members::rows(cache, channel_id, own);
+    let lines: Vec<Line<'_>> = match &rows {
+        None => vec![Line::styled(
+            " no list yet",
+            Style::new().fg(Color::DarkGray),
+        )],
+        Some(rows) => rows
+            .iter()
+            .map(|row| match row {
+                Row::Heading(title) => Line::styled(
+                    title.as_str(),
+                    Style::new()
+                        .fg(Color::DarkGray)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Row::Member { name, status, .. } => Line::from(vec![
+                    Span::styled("● ", Style::new().fg(format::status_color(*status))),
+                    Span::raw(name.as_str()),
+                ]),
+            })
+            .collect(),
+    };
+    let widest = lines.iter().map(Line::width).max().unwrap_or(0);
+    let width = u16::try_from(widest + 4)
+        .unwrap_or(u16::MAX)
+        .clamp(MEMBERS_MIN_WIDTH, MEMBERS_MAX_WIDTH)
+        .min(screen.width);
+    let height = u16::try_from(lines.len() + 2)
+        .unwrap_or(u16::MAX)
+        .min(screen.height.saturating_sub(MEMBERS_BOTTOM_MARGIN).max(3));
+    let area = Rect::new(screen.right() - width, screen.y, width, height);
+    frame.render_widget(Clear, area);
+    frame.render_widget(Paragraph::new(lines).block(panel("members", false)), area);
+}
+
 fn draw_help(frame: &mut Frame<'_>, screen: Rect, state: &UiState) {
     let sections = help::sections();
     let key_width = sections
@@ -507,6 +557,7 @@ mod tests {
             "My Guild #general",
             "12:34 MeNick: hi",
             "NORMAL",
+            "i to write · M members",
         ] {
             assert!(
                 screen.contains(expected),
@@ -580,6 +631,24 @@ mod tests {
         state.reply_to = Some(cord_core::model::Snowflake(101));
         let (screen, _) = render(&state, &cache);
         assert!(screen.contains("reply to MeNick: line 1"), "{screen}");
+    }
+
+    #[test]
+    fn members_panel_lists_the_participants_of_the_open_dm() {
+        use crate::test_support::DM;
+        let mut state = UiState::default();
+        state.open(DM);
+        let (screen, _) = render_sized(&state, &cache(), 100, 20);
+        assert!(!screen.contains("┌members"), "{screen}");
+
+        state.members_open = true;
+        let (screen, _) = render_sized(&state, &cache(), 100, 20);
+        for expected in ["┌members", "Members — 2", "● Friend", "● me"] {
+            assert!(
+                screen.contains(expected),
+                "missing {expected:?} in\n{screen}"
+            );
+        }
     }
 
     #[test]

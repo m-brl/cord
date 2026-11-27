@@ -226,6 +226,8 @@ pub struct UiState {
     pub search_selected: usize,
     /// Tab completion of the command line, while it goes on.
     pub completion: Option<Completion>,
+    /// The members of the open channel are shown in the top right corner (`M`).
+    pub members_open: bool,
     /// The help panel is shown over everything.
     pub help_open: bool,
     /// Lines the help panel is scrolled by.

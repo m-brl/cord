@@ -46,15 +46,16 @@ impl Protection {
 
 /// Turns `text` into the armored message to send.
 ///
-/// `to` is the single recipient of a 1:1 DM (`None` anywhere else) and `me` the current
-/// user. Signing needs `me` to be linked to a key. Encrypting needs `to` to be linked,
-/// and `me` too, so that the sender can read the message back. Nothing falls back to
-/// clear text: any problem is an error.
+/// `to` are the other participants of a DM or group DM (empty anywhere else) and `me` the
+/// current user. Signing needs `me` to be linked to a key. Encrypting needs every user of
+/// `to` to be linked, and `me` too, so that the sender can read the message back; if
+/// some keys are missing the error ([`GpgError::MissingKeys`]) lists those users. Nothing
+/// falls back to clear text: any problem is an error.
 pub async fn protect(
     store: &LinkStore,
     cipher: &dyn Cipher,
     protection: Protection,
-    to: Option<Snowflake>,
+    to: &[Snowflake],
     me: Option<Snowflake>,
     text: &str,
     max_len: usize,
@@ -71,17 +72,27 @@ pub async fn protect(
         None
     };
     let armored = if protection.encrypt {
-        let to = to.ok_or(GpgError::NotADm)?;
-        let recipient = store.get(to)?.ok_or(GpgError::Unlinked(
-            "the recipient is not linked to a key: select their DM, then :gpg link <fingerprint>",
-        ))?;
+        if to.is_empty() {
+            return Err(GpgError::NotPrivate);
+        }
+        let mut keys = Vec::with_capacity(to.len() + 1);
+        let mut missing = Vec::new();
+        for &user in to {
+            match store.get(user)? {
+                Some(key) => keys.push(key),
+                None => missing.push(user),
+            }
+        }
+        if !missing.is_empty() {
+            return Err(GpgError::MissingKeys(missing));
+        }
         let own = own.ok_or(GpgError::Unlinked(
             "you are not linked to a key, you could not read your own message: :gpg link me <fingerprint>",
         ))?;
-        let mut keys = vec![recipient];
-        if own != keys[0] {
-            keys.push(own);
-        }
+        keys.push(own);
+        // Two users may share a key.
+        let mut seen = std::collections::HashSet::new();
+        keys.retain(|key| seen.insert(key.clone()));
         cipher.encrypt(text, &keys, signer.as_ref()).await?
     } else {
         let signer = signer.expect("signing was asked for");
@@ -170,6 +181,7 @@ mod tests {
 
     const ME: Snowflake = Snowflake(1);
     const FRIEND: Snowflake = Snowflake(2);
+    const OTHER: Snowflake = Snowflake(3);
 
     fn fpr(c: char) -> Fingerprint {
         c.to_string().repeat(40).parse().unwrap()
@@ -245,7 +257,7 @@ mod tests {
         store: &LinkStore,
         cipher: &FakeCipher,
         protection: Protection,
-        to: Option<Snowflake>,
+        to: &[Snowflake],
     ) -> Result<String, GpgError> {
         protect(store, cipher, protection, to, Some(ME), "hi", 2000).await
     }
@@ -253,7 +265,7 @@ mod tests {
     #[tokio::test]
     async fn nothing_asked_means_the_text_as_it_is() {
         let cipher = FakeCipher::default();
-        let sent = protect_with(&store(&[]), &cipher, Protection::default(), None).await;
+        let sent = protect_with(&store(&[]), &cipher, Protection::default(), &[]).await;
         assert_eq!(sent.unwrap(), "hi");
     }
 
@@ -261,7 +273,7 @@ mod tests {
     async fn encrypts_for_the_recipient_and_for_me() {
         let cipher = FakeCipher::default();
         let store = store(&[(ME, 'A'), (FRIEND, 'B')]);
-        let sent = protect_with(&store, &cipher, ENCRYPT, Some(FRIEND))
+        let sent = protect_with(&store, &cipher, ENCRYPT, &[FRIEND])
             .await
             .unwrap();
         assert!(sent.starts_with(crate::ARMOR_HEADER));
@@ -275,7 +287,7 @@ mod tests {
     async fn encrypting_and_signing_signs_with_my_key() {
         let cipher = FakeCipher::default();
         let store = store(&[(ME, 'A'), (FRIEND, 'B')]);
-        protect_with(&store, &cipher, BOTH, Some(FRIEND))
+        protect_with(&store, &cipher, BOTH, &[FRIEND])
             .await
             .unwrap();
         assert_eq!(
@@ -288,17 +300,46 @@ mod tests {
     async fn the_same_key_twice_is_one_recipient() {
         let cipher = FakeCipher::default();
         let store = store(&[(ME, 'A'), (FRIEND, 'A')]);
-        protect_with(&store, &cipher, ENCRYPT, Some(FRIEND))
+        protect_with(&store, &cipher, ENCRYPT, &[FRIEND])
             .await
             .unwrap();
         assert_eq!(cipher.encrypted.lock().unwrap()[0].0, [fpr('A')]);
     }
 
     #[tokio::test]
+    async fn group_is_encrypted_for_every_member_and_me() {
+        let cipher = FakeCipher::default();
+        let store = store(&[(ME, 'A'), (FRIEND, 'B'), (OTHER, 'C')]);
+        let sent = protect_with(&store, &cipher, ENCRYPT, &[FRIEND, OTHER])
+            .await
+            .unwrap();
+        assert!(sent.starts_with(crate::ARMOR_HEADER));
+        assert_eq!(
+            *cipher.encrypted.lock().unwrap(),
+            [(vec![fpr('B'), fpr('C'), fpr('A')], None)]
+        );
+    }
+
+    #[tokio::test]
+    async fn group_with_missing_keys_lists_them_and_sends_nothing() {
+        let cipher = FakeCipher::default();
+        let third = Snowflake(4);
+        let store = store(&[(ME, 'A'), (FRIEND, 'B')]);
+        let error = protect_with(&store, &cipher, ENCRYPT, &[FRIEND, OTHER, third])
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&error, GpgError::MissingKeys(users) if users == &[OTHER, third]),
+            "{error}"
+        );
+        assert!(cipher.encrypted.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
     async fn signing_alone_leaves_the_text_readable_and_needs_no_recipient() {
         let cipher = FakeCipher::default();
         let store = store(&[(ME, 'A')]);
-        let sent = protect_with(&store, &cipher, SIGN, None).await.unwrap();
+        let sent = protect_with(&store, &cipher, SIGN, &[]).await.unwrap();
         assert!(sent.starts_with(SIGNED_HEADER) && sent.ends_with("hi"));
         assert_eq!(*cipher.signed.lock().unwrap(), [fpr('A')]);
     }
@@ -306,20 +347,23 @@ mod tests {
     #[tokio::test]
     async fn refuses_instead_of_sending_in_clear() {
         let cipher = FakeCipher::default();
-        // Not a 1:1 DM.
+        // Not a DM.
         let both = store(&[(ME, 'A'), (FRIEND, 'B')]);
-        let error = protect_with(&both, &cipher, ENCRYPT, None)
+        let error = protect_with(&both, &cipher, ENCRYPT, &[])
             .await
             .unwrap_err();
-        assert!(matches!(error, GpgError::NotADm), "{error}");
+        assert!(matches!(error, GpgError::NotPrivate), "{error}");
         // The recipient is not linked.
-        let error = protect_with(&store(&[(ME, 'A')]), &cipher, ENCRYPT, Some(FRIEND))
+        let error = protect_with(&store(&[(ME, 'A')]), &cipher, ENCRYPT, &[FRIEND])
             .await
             .unwrap_err();
-        assert!(error.to_string().contains("recipient"), "{error}");
+        assert!(
+            matches!(&error, GpgError::MissingKeys(users) if users == &[FRIEND]),
+            "{error}"
+        );
         // I am not linked: no signing, and no encrypting either.
         for protection in [SIGN, ENCRYPT] {
-            let error = protect_with(&store(&[(FRIEND, 'B')]), &cipher, protection, Some(FRIEND))
+            let error = protect_with(&store(&[(FRIEND, 'B')]), &cipher, protection, &[FRIEND])
                 .await
                 .unwrap_err();
             assert!(error.to_string().contains("you are not linked"), "{error}");
@@ -332,7 +376,7 @@ mod tests {
     async fn a_message_too_long_for_discord_is_refused() {
         let cipher = FakeCipher::default();
         let store = store(&[(ME, 'A')]);
-        let error = protect(&store, &cipher, SIGN, None, Some(ME), "hi", 10)
+        let error = protect(&store, &cipher, SIGN, &[], Some(ME), "hi", 10)
             .await
             .unwrap_err();
         assert!(
