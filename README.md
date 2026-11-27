@@ -1,0 +1,81 @@
+# cord
+
+> [!WARNING]
+> **Use at your own risk.** Discord's [Terms of Service](https://discord.com/terms) prohibit third-party clients and any automation of a user account ("self-bots"). Using `cord` with your account can get it **rate-limited, flagged, suspended or permanently banned**, and the authors accept no responsibility for it. `cord` mirrors the official web client's identity so its traffic looks like a browser session, but nothing guarantees it will go unnoticed. This project is not affiliated with or endorsed by Discord. Do not use an account you cannot afford to lose.
+
+A Discord **user-client** (not a bot) written in Rust: a small set of libraries that talk to Discord the way the official web client does, plus a full-screen terminal UI and a command-line frontend built on top.
+
+## Features
+
+- **Terminal UI** (`cord-tui`): vim-style modal interface (normal / insert / select / search modes) with a server and DM sidebar, message view, member list, replies, file attachments (including pasting a file or image from the clipboard), status and custom status, pinned servers, and a built-in help panel (`?`).
+- **Command line** (`cord-cli`): non-interactive, one command per invocation. Currently `count` loads new messages and prints the number of unread ones.
+- **QR-code login**: with no stored token, the frontends start the remote-auth flow and show a QR code to scan with the Discord mobile app.
+- **Local message cache**: recent messages are persisted in SQLite so they survive restarts.
+- **Optional behaviors**: message transformers that plug in without touching the core. The first one is OpenPGP encryption and signing of 1:1 DMs (see below).
+
+### PGP-encrypted DMs
+
+The `cord-gpg` module encrypts and signs messages with OpenPGP by shelling out to the `gpg` binary, which must be installed and on `PATH`. A SQLite store maps Discord users to key fingerprints. In the TUI:
+
+| Command | Effect |
+| --- | --- |
+| `:gpg` | link a key to a member of the open channel, or to yourself |
+| `:sign` | sign the next message (again to undo) |
+| `:encrypt` | encrypt the next message for the DM or group's members and you (again to undo) |
+
+Incoming PGP messages are shown as-is; select one (`s`) and press `Enter` to decrypt and verify it.
+
+## Getting started
+
+There is no global Rust toolchain requirement: the repository ships a Nix flake with everything needed (`cargo`, `rustc`, `clippy`, `rustfmt`, `rust-analyzer`, `pkg-config`).
+
+```sh
+nix develop -c cargo run -p cord-tui                 # full-screen frontend
+nix develop -c cargo run -p cord-cli -- count        # print the unread message count
+```
+
+Without Nix, any Rust toolchain at 1.85 or newer (edition 2024) works, with `pkg-config` installed.
+
+On first launch there is no token yet, so a QR code is printed (CLI) or shown (TUI). Scan it with the Discord mobile app. The token and starred conversations are stored in `$XDG_STATE_HOME/cord/state.db` (or `~/.local/state/cord/state.db`); the message cache goes under `$XDG_CACHE_HOME` (falling back to `$HOME`). Logging is controlled by `RUST_LOG` (default `warn`).
+
+## Development
+
+```sh
+nix develop -c cargo build --workspace
+nix develop -c cargo test --workspace
+nix develop -c cargo clippy --workspace --all-targets
+nix develop -c cargo fmt --all
+```
+
+CI (`.github/workflows/ci.yml`) runs `cargo fmt --check`, `cargo clippy -D warnings` and the unit tests on every push to `master` and on pull requests.
+
+HTTP and gateway tests use `wiremock` and fake transports, never the real Discord.
+
+## Architecture
+
+The project is a Cargo workspace. Lower layers never depend on higher ones.
+
+| Crate | Role |
+| --- | --- |
+| `cord-model` | Pure Discord data types, no IO. Tolerates unknown or missing fields, since user-client payloads change often. |
+| `cord-identity` | How we present ourselves to Discord: client properties, user agent, build number, endpoints. |
+| `cord-auth` | `TokenSource` trait: where the token comes from (file, environment, ...). |
+| `cord-remote-auth` | QR-code login (remote-auth gateway and RSA key). Emits steps for the caller to display. |
+| `cord-gateway` | WebSocket connection, built from small pure state machines (heartbeat, session, reconnect, close codes, inflate, decoder) orchestrated over a swappable transport. |
+| `cord-http` | REST client: rate limiting, headers, transport, and typed endpoints, one file per area. |
+| `cord-cache` | State rebuilt from gateway events, one store per entity, plus the SQLite message database. |
+| `cord-behavior` | `Behavior` trait: transforms message text on the way out (before send) and on the way in (before cache and UI). |
+| `cord-state` | What cord remembers on this machine: the login token and the starred conversations (`state.db`, readable by its owner only). |
+| `cord-core` | **The only crate a frontend depends on.** `ClientBuilder` wires token source, identity, gateway, REST, cache and behaviors into a `Client`, which exposes cache reads, a stream of `ClientEvent`s (emitted after the cache is updated) and user commands. |
+
+On top of the core:
+
+- `modules/behavior/gpg` (`cord-gpg`): OpenPGP behavior described above.
+- `modules/frontend/tui` (`cord-tui`): the ratatui/crossterm interface.
+- `modules/frontend/cli` (`cord-cli`): the one-shot command-line frontend.
+
+Frontends choose which behaviors to register on the `ClientBuilder`.
+
+## License
+
+GPL-3.0-or-later. See [LICENSE](LICENSE).
