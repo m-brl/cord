@@ -3,7 +3,7 @@
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
 use crate::action::Action;
-use crate::state::{Mode, UiState};
+use crate::state::{Focus, Mode, UiState};
 
 pub fn map(state: &UiState, key: KeyEvent) -> Option<Action> {
     let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
@@ -12,6 +12,9 @@ pub fn map(state: &UiState, key: KeyEvent) -> Option<Action> {
     }
     if state.help_open {
         return help_open(key.code);
+    }
+    if state.info_open {
+        return info_open(key.code);
     }
     match state.mode {
         Mode::Normal => normal(state, key.code, ctrl),
@@ -29,6 +32,16 @@ fn help_open(code: KeyCode) -> Option<Action> {
     }
 }
 
+fn info_open(code: KeyCode) -> Option<Action> {
+    match code {
+        KeyCode::Esc | KeyCode::Enter | KeyCode::Char('q' | 'i') => Some(Action::CloseInfo),
+        KeyCode::Char('d') => Some(Action::Download),
+        KeyCode::Char('j') | KeyCode::Down => Some(Action::Down),
+        KeyCode::Char('k') | KeyCode::Up => Some(Action::Up),
+        _ => None,
+    }
+}
+
 /// Keys while a message is selected: move, act on it, or leave.
 fn selecting(state: &UiState, code: KeyCode) -> Option<Action> {
     let action = match code {
@@ -39,6 +52,8 @@ fn selecting(state: &UiState, code: KeyCode) -> Option<Action> {
         KeyCode::Char('G') | KeyCode::End => Action::Bottom,
         KeyCode::Home => Action::Top,
         KeyCode::Char('r') => Action::Reply,
+        KeyCode::Char('i') => Action::ShowInfo,
+        KeyCode::Char('d') => Action::Download,
         KeyCode::Enter => Action::Reveal,
         KeyCode::Esc | KeyCode::Char('q') => Action::Cancel,
         _ => return None,
@@ -63,6 +78,9 @@ fn normal(state: &UiState, code: KeyCode, ctrl: bool) -> Option<Action> {
         KeyCode::Char('h') | KeyCode::Left => Action::FocusSidebar,
         KeyCode::Char('l') | KeyCode::Right | KeyCode::Enter => Action::Activate,
         KeyCode::Tab | KeyCode::BackTab => Action::ToggleFocus,
+        // On the sidebar or the members, `i` is about what the cursor is on; on the
+        // messages, it writes.
+        KeyCode::Char('i') if state.focus != Focus::Messages => Action::ShowDetails,
         KeyCode::Char('i' | 'a') => Action::Insert,
         KeyCode::Char('s') => Action::Select,
         KeyCode::Char('M') => Action::ToggleMembers,
@@ -88,7 +106,7 @@ fn editing(mode: Mode, key: KeyEvent) -> Option<Action> {
         KeyCode::Enter => Action::Submit,
         KeyCode::Delete if ctrl => Action::DeleteWord,
         KeyCode::Char('v') if ctrl && mode == Mode::Insert => Action::PasteClipboard,
-        KeyCode::Tab if mode == Mode::Command => Action::Complete,
+        KeyCode::Tab if matches!(mode, Mode::Command | Mode::Insert) => Action::Complete,
         KeyCode::Tab | KeyCode::Down if mode == Mode::Search => Action::Down,
         KeyCode::BackTab | KeyCode::Up if mode == Mode::Search => Action::Up,
         KeyCode::Backspace => Action::Backspace,
@@ -124,7 +142,12 @@ mod tests {
         assert_eq!(map(key(KeyCode::Char('l'))), Some(Action::Activate));
         assert_eq!(map(key(KeyCode::Char('h'))), Some(Action::FocusSidebar));
         assert_eq!(map(key(KeyCode::Tab)), Some(Action::ToggleFocus));
-        assert_eq!(map(key(KeyCode::Char('i'))), Some(Action::Insert));
+        assert_eq!(map(key(KeyCode::Char('a'))), Some(Action::Insert));
+        assert_eq!(
+            map(key(KeyCode::Char('i'))),
+            Some(Action::ShowDetails),
+            "the sidebar has the focus"
+        );
         assert_eq!(map(key(KeyCode::Char('s'))), Some(Action::Select));
         assert_eq!(map(key(KeyCode::Char('M'))), Some(Action::ToggleMembers));
         assert_eq!(map(key(KeyCode::Char(':'))), Some(Action::Command));
@@ -147,7 +170,7 @@ mod tests {
         assert_eq!(map(&state, key(KeyCode::Char('G'))), Some(Action::Bottom));
         assert_eq!(map(&state, key(KeyCode::Char('r'))), Some(Action::Reply));
         assert_eq!(map(&state, key(KeyCode::Esc)), Some(Action::Cancel));
-        assert_eq!(map(&state, key(KeyCode::Char('i'))), None, "no typing");
+        assert_eq!(map(&state, key(KeyCode::Char('x'))), None, "no typing");
         assert_eq!(map(&state, key(KeyCode::Char('g'))), Some(Action::PendingG));
         state.pending_g = true;
         assert_eq!(map(&state, key(KeyCode::Char('g'))), Some(Action::Top));
@@ -221,7 +244,7 @@ mod tests {
     }
 
     #[test]
-    fn tab_completes_only_commands() {
+    fn tab_completes_commands_and_mentions() {
         let tab = key(KeyCode::Tab);
         let command = UiState {
             mode: Mode::Command,
@@ -232,7 +255,7 @@ mod tests {
             mode: Mode::Insert,
             ..UiState::default()
         };
-        assert_eq!(map(&insert, tab), None);
+        assert_eq!(map(&insert, tab), Some(Action::Complete));
     }
 
     #[test]
@@ -247,6 +270,39 @@ mod tests {
         );
         assert_eq!(map(&state, key(KeyCode::Char('j'))), Some(Action::Down));
         assert_eq!(map(&state, key(KeyCode::Char('i'))), None);
+        assert_eq!(map(&state, ctrl('c')), Some(Action::Quit));
+    }
+
+    #[test]
+    fn i_shows_details_on_the_sidebar_and_the_members_and_writes_on_the_messages() {
+        let mut state = UiState::default();
+        for focus in [Focus::Sidebar, Focus::Members] {
+            state.focus = focus;
+            assert_eq!(
+                map(&state, key(KeyCode::Char('i'))),
+                Some(Action::ShowDetails)
+            );
+        }
+        state.focus = Focus::Messages;
+        assert_eq!(map(&state, key(KeyCode::Char('i'))), Some(Action::Insert));
+        assert_eq!(map(&state, key(KeyCode::Char('a'))), Some(Action::Insert));
+    }
+
+    #[test]
+    fn i_shows_the_details_of_the_selected_message_and_takes_the_keys() {
+        let mut state = UiState {
+            mode: Mode::Select,
+            ..UiState::default()
+        };
+        assert_eq!(map(&state, key(KeyCode::Char('i'))), Some(Action::ShowInfo));
+        assert_eq!(map(&state, key(KeyCode::Char('d'))), Some(Action::Download));
+        state.info_open = true;
+        for code in [KeyCode::Esc, KeyCode::Char('i'), KeyCode::Char('q')] {
+            assert_eq!(map(&state, key(code)), Some(Action::CloseInfo));
+        }
+        assert_eq!(map(&state, key(KeyCode::Char('j'))), Some(Action::Down));
+        assert_eq!(map(&state, key(KeyCode::Char('d'))), Some(Action::Download));
+        assert_eq!(map(&state, key(KeyCode::Char('r'))), None);
         assert_eq!(map(&state, ctrl('c')), Some(Action::Quit));
     }
 

@@ -11,7 +11,7 @@ use crate::format;
 use crate::help;
 use crate::members::{self, Row};
 use crate::sidebar::{self, Entry, Marker};
-use crate::state::{Focus, History, Mode, Status, UiState, Viewport};
+use crate::state::{Focus, History, Mode, Status, Subject, UiState, Viewport};
 
 const SIDEBAR_WIDTH: u16 = 28;
 const ACCENT: Color = Color::Cyan;
@@ -22,6 +22,8 @@ const MEMBERS_MIN_WIDTH: u16 = 20;
 const MEMBERS_MAX_WIDTH: u16 = 36;
 /// Rows kept free under the members window.
 const MEMBERS_BOTTOM_MARGIN: u16 = 3;
+/// Width of the message details window.
+const INFO_WIDTH: u16 = 90;
 const SELECTED_BG: Color = Color::Indexed(236);
 /// Longest preview of the message being answered, in the input title.
 const REPLY_PREVIEW: usize = 40;
@@ -46,10 +48,26 @@ pub fn draw(frame: &mut Frame<'_>, state: &UiState, cache: &Cache) -> Viewport {
     let viewport = draw_messages(frame, messages, state, cache);
     draw_input(frame, input, state, cache);
     draw_status(frame, status, state);
-    draw_completions(frame, main, status, state);
+    let anchor = if state.mode == Mode::Insert {
+        input
+    } else {
+        status
+    };
+    draw_completions(frame, main, anchor, state);
     draw_search_results(frame, main, status, state, cache);
     if state.members_open {
         draw_members(frame, frame.area(), state, cache);
+    }
+    if state.info_open {
+        // The last row stays free: it tells how a download went.
+        let screen = frame.area();
+        let above_status = Rect::new(
+            screen.x,
+            screen.y,
+            screen.width,
+            screen.height.saturating_sub(1),
+        );
+        draw_info(frame, above_status, state, cache);
     }
     if state.help_open {
         draw_help(frame, frame.area(), state);
@@ -323,6 +341,7 @@ fn draw_input(frame: &mut Frame<'_>, area: Rect, state: &UiState, cache: &Cache)
 
 /// The candidates of the Tab completion, listed above the command line.
 fn draw_completions(frame: &mut Frame<'_>, main: Rect, status: Rect, state: &UiState) {
+    // `status` is the row the list sits right above: the input box while writing.
     let Some(completion) = state.completion.as_ref().filter(|c| c.candidates.len() > 1) else {
         return;
     };
@@ -384,26 +403,50 @@ fn draw_members(frame: &mut Frame<'_>, screen: Rect, state: &UiState, cache: &Ca
     };
     let own = state.presence.unwrap_or(cord_core::model::Status::Online);
     let rows = members::rows(cache, channel_id, own);
+    let focused = state.focus == Focus::Members;
+    // The line of the member under the cursor, to highlight and keep in view.
+    let mut cursor_line = None;
+    let mut members_seen = 0;
     let lines: Vec<Line<'_>> = match &rows {
         None => vec![Line::styled(
             " no list yet",
             Style::new().fg(Color::DarkGray),
         )],
-        Some(rows) => rows
-            .iter()
-            .map(|row| match row {
-                Row::Heading(title) => Line::styled(
-                    title.as_str(),
-                    Style::new()
-                        .fg(Color::DarkGray)
-                        .add_modifier(Modifier::BOLD),
-                ),
-                Row::Member { name, status, .. } => Line::from(vec![
-                    Span::styled("● ", Style::new().fg(format::status_color(*status))),
-                    Span::raw(name.as_str()),
-                ]),
-            })
-            .collect(),
+        Some(rows) => {
+            let last = members::selectable(rows).len().saturating_sub(1);
+            let cursor = state.members_cursor.min(last);
+            rows.iter()
+                .enumerate()
+                .map(|(at, row)| match row {
+                    Row::Heading(title) => Line::styled(
+                        title.as_str(),
+                        Style::new()
+                            .fg(Color::DarkGray)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                    Row::Member {
+                        user_id,
+                        name,
+                        status,
+                        ..
+                    } => {
+                        let selectable = user_id.is_some();
+                        let here = selectable && members_seen == cursor;
+                        members_seen += usize::from(selectable);
+                        let line = Line::from(vec![
+                            Span::styled("● ", Style::new().fg(format::status_color(*status))),
+                            Span::raw(name.as_str()),
+                        ]);
+                        if here && focused {
+                            cursor_line = Some(at);
+                            line.style(Style::new().fg(Color::Black).bg(ACCENT))
+                        } else {
+                            line
+                        }
+                    }
+                })
+                .collect()
+        }
     };
     let widest = lines.iter().map(Line::width).max().unwrap_or(0);
     let width = u16::try_from(widest + 4)
@@ -414,8 +457,72 @@ fn draw_members(frame: &mut Frame<'_>, screen: Rect, state: &UiState, cache: &Ca
         .unwrap_or(u16::MAX)
         .min(screen.height.saturating_sub(MEMBERS_BOTTOM_MARGIN).max(3));
     let area = Rect::new(screen.right() - width, screen.y, width, height);
+    // Scrolls just enough for the cursor to stay in the window.
+    let inner = usize::from(height.saturating_sub(2));
+    let offset = cursor_line.map_or(0, |at| (at + 1).saturating_sub(inner));
     frame.render_widget(Clear, area);
-    frame.render_widget(Paragraph::new(lines).block(panel("members", false)), area);
+    frame.render_widget(
+        Paragraph::new(lines)
+            .scroll((u16::try_from(offset).unwrap_or(u16::MAX), 0))
+            .block(panel("members", focused)),
+        area,
+    );
+}
+
+/// Everything about the selected message, in a window over the screen.
+fn draw_info(frame: &mut Frame<'_>, screen: Rect, state: &UiState, cache: &Cache) {
+    let message = state
+        .current
+        .zip(state.selected)
+        .and_then(|(channel_id, id)| cache.messages().get(channel_id, id));
+    let width = INFO_WIDTH.min(screen.width);
+    let inner_width = width.saturating_sub(2);
+    let subject = state.subject.map(|subject| {
+        let own = state.presence.unwrap_or(cord_core::model::Status::Online);
+        let rows = state
+            .current
+            .and_then(|channel_id| members::rows(cache, channel_id, own))
+            .unwrap_or_default();
+        format::subject_details(cache, subject, &rows, usize::from(inner_width))
+    });
+    let lines = match message {
+        _ if subject.is_some() => subject.unwrap_or_default(),
+        Some(message) => format::message_details(
+            cache,
+            message,
+            state.reveals.get(&message.id),
+            usize::from(inner_width),
+        ),
+        None => vec![Line::styled(
+            "this message is no longer available",
+            Style::new().fg(Color::DarkGray),
+        )],
+    };
+    // The lines are already cut to the window, with their own indentation.
+    let wrapped = u16::try_from(lines.len()).unwrap_or(u16::MAX);
+    let height = wrapped.saturating_add(2).min(screen.height);
+    let max_scroll = wrapped.saturating_sub(height.saturating_sub(2));
+    state.info_max_scroll.set(max_scroll);
+    let area = Rect::new(
+        screen.x + (screen.width - width) / 2,
+        screen.y + (screen.height - height) / 2,
+        width,
+        height,
+    );
+    let title = match state.subject {
+        Some(Subject::User(_)) => "profile - Esc closes, j k scroll",
+        Some(Subject::Guild(_)) => "server - Esc closes, j k scroll",
+        Some(Subject::Channel(_)) => "channel - Esc closes, j k scroll",
+        None => "message - d downloads, Esc closes, j k scroll",
+    };
+    let block = panel(title, true);
+    frame.render_widget(Clear, area);
+    frame.render_widget(
+        Paragraph::new(lines)
+            .block(block)
+            .scroll((state.info_scroll.min(max_scroll), 0)),
+        area,
+    );
 }
 
 fn draw_help(frame: &mut Frame<'_>, screen: Rect, state: &UiState) {
@@ -657,12 +764,40 @@ mod tests {
             help_open: true,
             ..UiState::default()
         };
-        let (screen, _) = render_sized(&state, &cache(), 100, 40);
+        let (screen, _) = render_sized(&state, &cache(), 100, 46);
         for expected in [
             "help - Esc closes",
             "Normal mode",
             "Shift-Enter",
             ":attach <path>",
+        ] {
+            assert!(
+                screen.contains(expected),
+                "missing {expected:?} in\n{screen}"
+            );
+        }
+    }
+
+    #[test]
+    fn info_window_shows_the_selected_message() {
+        let mut cache = cache();
+        cache
+            .messages_mut()
+            .insert_many([message(GENERAL, Some(GUILD), 1, "hi")]);
+        let mut state = UiState {
+            mode: Mode::Select,
+            info_open: true,
+            ..UiState::default()
+        };
+        state.open(GENERAL);
+        state.selected = Some(cord_core::model::Snowflake(500));
+        let (screen, _) = render_sized(&state, &cache, 100, 30);
+        for expected in [
+            "message - d downloads, Esc closes",
+            "Author",
+            "MeNick",
+            "Signature",
+            "Attachments (0)",
         ] {
             assert!(
                 screen.contains(expected),

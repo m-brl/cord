@@ -20,6 +20,8 @@ const PAGE: u8 = 50;
 #[derive(Debug)]
 pub enum Outcome {
     Opened,
+    /// The DM with a user exists and its messages were fetched.
+    DmOpened(Snowflake),
     Older {
         channel_id: Snowflake,
         before: Option<Snowflake>,
@@ -39,6 +41,11 @@ pub enum Outcome {
     Revealed {
         message_id: Snowflake,
         result: Result<Revealed, GpgError>,
+    },
+    /// Attachments were saved, or some could not be.
+    Downloaded {
+        saved: Vec<PathBuf>,
+        failed: Vec<String>,
     },
     StatusSet {
         status: Availability,
@@ -60,6 +67,12 @@ pub async fn run(client: Arc<Client>, gpg: Gpg, effect: Effect) -> Outcome {
         Effect::Open(channel_id) => match open(&client, channel_id).await {
             Ok(()) => Outcome::Opened,
             Err(error) => Outcome::Failed(error),
+        },
+        Effect::OpenDm { user_id, name } => match open_dm(&client, user_id).await {
+            Ok(channel_id) => Outcome::DmOpened(channel_id),
+            Err(error) => Outcome::Failed(CoreError::Task(format!(
+                "cannot open the DM with {name}: {error}"
+            ))),
         },
         Effect::FetchOlder { channel_id, before } => {
             let page = GetMessages {
@@ -133,8 +146,33 @@ pub async fn run(client: Arc<Client>, gpg: Gpg, effect: Effect) -> Outcome {
             Ok(files) => Outcome::Pasted(files),
             Err(error) => Outcome::Failed(CoreError::Task(error)),
         },
+        Effect::Download(files) => download(&client, &files).await,
         Effect::Quit => Outcome::Opened,
     }
+}
+
+/// Fetches each file and saves it in the downloads folder; one failing does not stop the rest.
+async fn download(client: &Client, files: &[(String, String)]) -> Outcome {
+    let dir = crate::download::dir();
+    let mut saved = Vec::new();
+    let mut failed = Vec::new();
+    for (filename, url) in files {
+        let result = match client.http().download(url).await {
+            Ok(data) => {
+                let (dir, filename) = (dir.clone(), filename.clone());
+                tokio::task::spawn_blocking(move || crate::download::save(&dir, &filename, &data))
+                    .await
+                    .map_err(|e| e.to_string())
+                    .and_then(|r| r.map_err(|e| e.to_string()))
+            }
+            Err(error) => Err(error.to_string()),
+        };
+        match result {
+            Ok(path) => saved.push(path),
+            Err(error) => failed.push(format!("{filename}: {error}")),
+        }
+    }
+    Outcome::Downloaded { saved, failed }
 }
 
 /// The files the clipboard holds, or its image saved as a file.
@@ -159,6 +197,8 @@ async fn send(
     reply_to: Option<Snowflake>,
     protection: Protection,
 ) -> Result<(), CoreError> {
+    let mentioned = crate::mentions::outgoing(&client.cache().read(), channel_id, text);
+    let text = mentioned.as_str();
     let protected;
     let text = if protection.is_none() {
         text
@@ -228,6 +268,14 @@ fn describe(client: &Client, error: GpgError) -> String {
     )
 }
 
+/// Asks Discord for the DM with `user_id` (it returns the existing one), then loads it like
+/// any opened channel.
+async fn open_dm(client: &Client, user_id: Snowflake) -> Result<Snowflake, CoreError> {
+    let channel_id = client.open_dm(user_id).await?.id;
+    open(client, channel_id).await?;
+    Ok(channel_id)
+}
+
 /// Messages kept on disk first (shown at once), then the guild subscription, the
 /// latest page, and the read marker.
 async fn open(client: &Client, channel_id: Snowflake) -> Result<(), CoreError> {
@@ -260,6 +308,7 @@ async fn open(client: &Client, channel_id: Snowflake) -> Result<(), CoreError> {
 pub fn apply(outcome: Outcome, state: &mut UiState, cache: &Cache) {
     match outcome {
         Outcome::Opened | Outcome::Sent | Outcome::StarSaved => {}
+        Outcome::DmOpened(channel_id) => state.open(channel_id),
         Outcome::StatusSet { status, text } => {
             state.presence = Some(status);
             if let Some(text) = text {
@@ -276,6 +325,26 @@ pub fn apply(outcome: Outcome, state: &mut UiState, cache: &Cache) {
         Outcome::Pasted(files) => crate::commands::attach_files(state, files),
         Outcome::GpgLinked { name, fingerprint } => {
             state.info(format!("linked {name} to key {fingerprint}"));
+        }
+        Outcome::Downloaded { saved, failed } if failed.is_empty() => {
+            let names: Vec<_> = saved
+                .iter()
+                .filter_map(|p| p.file_name())
+                .map(|n| n.to_string_lossy())
+                .collect();
+            let dir = saved
+                .first()
+                .and_then(|p| p.parent())
+                .map(|d| d.display().to_string())
+                .unwrap_or_default();
+            state.info(format!("saved {} in {dir}", names.join(", ")));
+        }
+        Outcome::Downloaded { saved, failed } => {
+            state.error(format!(
+                "not downloaded: {} ({} saved)",
+                failed.join("; "),
+                saved.len()
+            ));
         }
         Outcome::Revealed { message_id, result } => {
             // Hiding the message meanwhile (or leaving the channel) cancels the opening.

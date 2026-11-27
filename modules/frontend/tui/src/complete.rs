@@ -29,6 +29,16 @@ const MAX_CANDIDATES: usize = 200;
 /// Tab on the command line. The first press completes as far as the candidates agree
 /// (or fully when there is just one) and lists them; the next ones cycle through them.
 pub fn complete(input: &mut LineInput, state: &mut Option<Completion>) {
+    complete_with(input, state, candidates);
+}
+
+/// [`complete`] for any kind of word: `find` gets the text before the cursor and gives
+/// back the char index where the word starts, and what it may be replaced with.
+pub fn complete_with(
+    input: &mut LineInput,
+    state: &mut Option<Completion>,
+    find: impl FnOnce(&str) -> (usize, Vec<Candidate>),
+) {
     if let Some(completion) = state.as_mut().filter(|c| c.candidates.len() > 1) {
         let next = completion
             .selected
@@ -37,7 +47,7 @@ pub fn complete(input: &mut LineInput, state: &mut Option<Completion>) {
         input.replace_range(completion.start, &completion.candidates[next].text);
         return;
     }
-    let (start, candidates) = candidates(input.before_cursor());
+    let (start, candidates) = find(input.before_cursor());
     match candidates.as_slice() {
         [] => *state = None,
         [only] => {

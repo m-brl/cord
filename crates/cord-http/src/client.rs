@@ -87,6 +87,32 @@ impl HttpClient {
         self.execute(route, body).await.map(drop)
     }
 
+    /// Fetches a file that is not part of the API, such as an attachment on the CDN.
+    ///
+    /// Only the user agent is sent: the token and the other API headers stay out of
+    /// requests to hosts that have no use for them. Not rate limited, and not retried.
+    pub async fn download(&self, url: &str) -> Result<Vec<u8>, HttpError> {
+        if !url.starts_with("https://") && !url.starts_with("http://") {
+            return Err(HttpError::Transport(format!("not an http(s) url: {url}")));
+        }
+        let request = HttpRequest {
+            method: crate::Method::Get,
+            url: url.to_owned(),
+            headers: vec![(
+                "User-Agent".to_owned(),
+                self.headers.user_agent().to_owned(),
+            )],
+            body: None,
+        };
+        tracing::debug!("download");
+        let response = self.transport.execute(request).await?;
+        if (200..300).contains(&response.status) {
+            Ok(response.body)
+        } else {
+            Err(HttpError::from_response(response.status, &response.body))
+        }
+    }
+
     /// Runs the pipeline and returns a successful response.
     async fn execute(&self, route: &Route, body: Option<Body>) -> Result<HttpResponse, HttpError> {
         let key = route.bucket_key();

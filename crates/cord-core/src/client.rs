@@ -2,14 +2,14 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use cord_behavior::{BehaviorChain, SendTarget};
-use cord_cache::MessageDb;
 use cord_cache::disk::RECENT_LIMIT;
+use cord_cache::{ApplyEvent, MessageDb};
 use cord_gateway::payload::{
     GuildSubscription, GuildSubscriptionsBulk, PresenceUpdate, RequestLastMessages,
 };
 use cord_gateway::{GatewayError, GatewayHandle};
 use cord_http::{CreateMessage, GetMessages, HttpClient, Upload};
-use cord_model::{Message, MessageReference, Snowflake, Status};
+use cord_model::{Channel, Event, Message, MessageReference, Snowflake, Status};
 use cord_state::StateDb;
 use tokio::sync::broadcast;
 use tokio::task::JoinHandle;
@@ -155,6 +155,16 @@ impl Client {
             author_id: cache.users().current_user_id(),
             recipients,
         }
+    }
+
+    /// Opens (or finds) the DM with `user_id` and adds it to the cache, so that it can be
+    /// shown right away; the gateway's own CHANNEL_CREATE, if any, only updates it.
+    pub async fn open_dm(&self, user_id: Snowflake) -> Result<Channel, CoreError> {
+        let channel = self.http.create_dm(&[user_id]).await?;
+        self.cache
+            .write()
+            .apply(&Event::ChannelCreate(Box::new(channel.clone())));
+        Ok(channel)
     }
 
     /// What to call when the user opens a conversation, before fetching its history.

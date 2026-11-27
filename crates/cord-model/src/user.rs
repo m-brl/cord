@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 
-use crate::Snowflake;
 use crate::serde_util::null_as_default;
+use crate::{Member, Snowflake};
 
 /// A Discord user.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -18,6 +18,10 @@ pub struct User {
     pub avatar: Option<String>,
     #[serde(default, deserialize_with = "null_as_default")]
     pub bot: bool,
+    /// Only on the `mentions` of a server message: the mentioned person's membership,
+    /// with the nickname they have there.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub member: Option<Box<Member>>,
 }
 
 impl User {
@@ -30,6 +34,15 @@ impl User {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_mention_carries_the_nickname_of_the_server() {
+        let user: User = serde_json::from_str(
+            r#"{"id":"1","username":"alice","member":{"nick":"Al","roles":[]}}"#,
+        )
+        .unwrap();
+        assert_eq!(user.member.unwrap().nick.as_deref(), Some("Al"));
+    }
 
     #[test]
     fn display_name_prefers_global_name() {

@@ -3,13 +3,13 @@
 use std::path::PathBuf;
 
 use cord_core::cache::Cache;
-use cord_core::model::{Snowflake, Status as Availability};
+use cord_core::model::{ChannelType, Snowflake, Status as Availability};
 use cord_gpg::{Fingerprint, Protection};
 
 use crate::search::{self, Target};
 use crate::sidebar::{self, Entry};
-use crate::state::{Focus, History, Mode, Reveal, UiState};
-use crate::{commands, complete, help};
+use crate::state::{Focus, History, Mode, Reveal, Subject, UiState};
+use crate::{commands, complete, help, members, mentions};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Action {
@@ -32,6 +32,14 @@ pub enum Action {
     Reply,
     /// In select mode, Enter: opens the selected PGP message, or hides it again.
     Reveal,
+    /// In select mode, `i`: shows everything about the selected message.
+    ShowInfo,
+    CloseInfo,
+    /// `i` on the sidebar or the members: shows the profile, server or channel under the
+    /// cursor.
+    ShowDetails,
+    /// In select mode or in the details, `d`: saves the attachments of the selected message.
+    Download,
     Command,
     /// `/`: search people, channels and servers.
     Search,
@@ -64,6 +72,11 @@ pub enum Action {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Effect {
     Open(Snowflake),
+    /// Opens (creating it if need be) the DM with a user, then shows it.
+    OpenDm {
+        user_id: Snowflake,
+        name: String,
+    },
     FetchOlder {
         channel_id: Snowflake,
         before: Option<Snowflake>,
@@ -85,6 +98,8 @@ pub enum Effect {
         content: String,
         author: Snowflake,
     },
+    /// Saves attachments, as (file name, url), into the downloads folder.
+    Download(Vec<(String, String)>),
     /// `text` is shown behind the status: `None` leaves it as it is, an empty one clears it.
     SetStatus {
         status: Availability,
@@ -114,6 +129,9 @@ pub fn apply(action: Action, state: &mut UiState, cache: &Cache) -> Option<Effec
     if state.help_open {
         return help_action(action, state);
     }
+    if state.info_open {
+        return info_action(action, state, cache);
+    }
     match action {
         Action::Quit => return Some(Effect::Quit),
         Action::PendingG => state.pending_g = true,
@@ -121,7 +139,7 @@ pub fn apply(action: Action, state: &mut UiState, cache: &Cache) -> Option<Effec
         Action::ToggleFocus => {
             state.focus = match state.focus {
                 Focus::Sidebar => Focus::Messages,
-                Focus::Messages => Focus::Sidebar,
+                Focus::Messages | Focus::Members => Focus::Sidebar,
             }
         }
         Action::Insert if state.current.is_some() => state.mode = Mode::Insert,
@@ -135,6 +153,16 @@ pub fn apply(action: Action, state: &mut UiState, cache: &Cache) -> Option<Effec
         Action::Reply => {}
         Action::Reveal if state.mode == Mode::Select => return reveal(state, cache),
         Action::Reveal => {}
+        Action::ShowInfo if state.mode == Mode::Select && state.selected.is_some() => {
+            state.open_info();
+        }
+        Action::ShowDetails => match details_subject(state, cache) {
+            Some(subject) => state.open_subject(subject),
+            None => state.error("nothing to show here"),
+        },
+        Action::ShowInfo | Action::CloseInfo => {}
+        Action::Download if state.mode == Mode::Select => return download(state, cache),
+        Action::Download => {}
         Action::Command => {
             state.mode = Mode::Command;
             state.command.take();
@@ -147,6 +175,9 @@ pub fn apply(action: Action, state: &mut UiState, cache: &Cache) -> Option<Effec
         // Escape in normal mode first closes the members panel.
         Action::Cancel if state.mode == Mode::Normal && state.members_open => {
             state.members_open = false;
+            if state.focus == Focus::Members {
+                state.focus = Focus::Messages;
+            }
         }
         Action::Cancel => {
             // Then it drops the reply that was being prepared.
@@ -156,8 +187,19 @@ pub fn apply(action: Action, state: &mut UiState, cache: &Cache) -> Option<Effec
             state.selected = None;
             state.mode = Mode::Normal;
         }
+        // `M` opens the members and moves the cursor there; on the members already, it
+        // closes them. If they are open but not focused, it only moves the cursor there.
         Action::ToggleMembers if state.current.is_some() => {
-            state.members_open = !state.members_open;
+            if state.members_open && state.focus == Focus::Members {
+                state.members_open = false;
+                state.focus = Focus::Messages;
+            } else {
+                if !state.members_open {
+                    state.members_cursor = 0;
+                }
+                state.members_open = true;
+                state.focus = Focus::Members;
+            }
         }
         Action::ToggleMembers => state.error("open a channel first"),
         Action::PasteClipboard => return paste_clipboard(state),
@@ -165,6 +207,13 @@ pub fn apply(action: Action, state: &mut UiState, cache: &Cache) -> Option<Effec
         Action::CloseHelp => {}
         Action::Complete if state.mode == Mode::Command => {
             complete::complete(&mut state.command, &mut state.completion);
+        }
+        Action::Complete if state.mode == Mode::Insert => {
+            if let Some(channel_id) = state.current {
+                complete::complete_with(&mut state.input, &mut state.completion, |line| {
+                    mentions::candidates(cache, channel_id, line)
+                });
+            }
         }
         Action::Complete => {}
         Action::Down | Action::Up if state.mode == Mode::Search => {
@@ -200,10 +249,14 @@ pub fn apply(action: Action, state: &mut UiState, cache: &Cache) -> Option<Effec
         Action::CursorEnd => editor(state).end(),
         Action::Submit => return submit(state, cache),
         Action::Activate if state.focus == Focus::Sidebar => return activate(state, cache),
+        Action::Activate if state.focus == Focus::Members => {
+            return open_member_dm(state, cache);
+        }
         Action::Activate => {}
         _ => match state.focus {
             Focus::Sidebar => navigate_sidebar(action, state, cache),
             Focus::Messages => return scroll_messages(action, state, cache),
+            Focus::Members => navigate_members(action, state, cache),
         },
     }
     None
@@ -223,6 +276,29 @@ fn help_action(action: Action, state: &mut UiState) -> Option<Effect> {
     None
 }
 
+/// Keys while the message details are open: scroll, close, or quit.
+fn info_action(action: Action, state: &mut UiState, cache: &Cache) -> Option<Effect> {
+    match action {
+        Action::Quit => return Some(Effect::Quit),
+        // Only messages have files.
+        Action::Download if state.subject.is_some() => {}
+        Action::Download => return download(state, cache),
+        Action::CloseInfo | Action::Cancel => {
+            state.info_open = false;
+            state.subject = None;
+        }
+        Action::Down => {
+            state.info_scroll = state
+                .info_scroll
+                .saturating_add(1)
+                .min(state.info_max_scroll.get());
+        }
+        Action::Up => state.info_scroll = state.info_scroll.saturating_sub(1),
+        _ => {}
+    }
+    None
+}
+
 /// What a terminal paste does. Text goes into the field being edited. An empty paste is
 /// what terminals send when the clipboard holds no text, so it means files or an image;
 /// a paste that is only `file://` links (a dropped file) attaches those files.
@@ -231,7 +307,11 @@ pub fn paste(text: &str, state: &mut UiState) -> Option<Effect> {
         return paste_clipboard(state);
     }
     let files = crate::clipboard::parse_file_uris(text);
-    if !files.is_empty() && matches!(state.mode, Mode::Normal | Mode::Insert) && !state.help_open {
+    if !files.is_empty()
+        && matches!(state.mode, Mode::Normal | Mode::Insert)
+        && !state.help_open
+        && !state.info_open
+    {
         if state.current.is_none() {
             state.error("open a channel first");
         } else {
@@ -257,7 +337,7 @@ pub fn paste(text: &str, state: &mut UiState) -> Option<Effect> {
 
 /// Asks for the files or the image of the clipboard, to go with the next message.
 fn paste_clipboard(state: &mut UiState) -> Option<Effect> {
-    if !matches!(state.mode, Mode::Normal | Mode::Insert) || state.help_open {
+    if !matches!(state.mode, Mode::Normal | Mode::Insert) || state.help_open || state.info_open {
         return None;
     }
     if state.current.is_none() {
@@ -359,6 +439,23 @@ fn reveal(state: &mut UiState, cache: &Cache) -> Option<Effect> {
     })
 }
 
+/// `d` on the selected message: asks for its attachments to be saved.
+fn download(state: &mut UiState, cache: &Cache) -> Option<Effect> {
+    let channel_id = state.current?;
+    let message = cache.messages().get(channel_id, state.selected?)?;
+    if message.attachments.is_empty() {
+        state.error("no attachment to download");
+        return None;
+    }
+    let files: Vec<_> = message
+        .attachments
+        .iter()
+        .map(|a| (a.filename.clone(), a.url.clone()))
+        .collect();
+    state.info(format!("downloading {} file(s)…", files.len()));
+    Some(Effect::Download(files))
+}
+
 /// `s`: starts on the newest message of the channel.
 fn start_select(state: &mut UiState, cache: &Cache) {
     let Some(channel_id) = state.current else {
@@ -372,7 +469,9 @@ fn start_select(state: &mut UiState, cache: &Cache) {
     state.selected = Some(newest.id);
     state.focus = Focus::Messages;
     state.mode = Mode::Select;
-    state.info("select: j k move, Enter opens a PGP message, r reply, Esc cancels");
+    state.info(
+        "select: j k move, Enter opens a PGP message, r reply, i details, d download, Esc cancels",
+    );
 }
 
 /// Moves the cursor over the messages; at the oldest one, asks for older ones.
@@ -417,6 +516,105 @@ fn activate(state: &mut UiState, cache: &Cache) -> Option<Effect> {
         }
         Entry::Header(_) | Entry::Category(_) | Entry::Forum(_) => None,
     }
+}
+
+/// The members the cursor of the members window can stop on, in the open channel.
+fn member_targets(state: &UiState, cache: &Cache) -> Vec<(Snowflake, String)> {
+    let Some(channel_id) = state.current else {
+        return Vec::new();
+    };
+    let own = state.presence.unwrap_or(Availability::Online);
+    members::rows(cache, channel_id, own)
+        .map(|rows| {
+            members::selectable(&rows)
+                .into_iter()
+                .map(|(id, name)| (id, name.to_owned()))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// A channel's details: those of the user for a 1:1 DM, else of the channel.
+fn channel_subject(cache: &Cache, channel_id: Snowflake) -> Subject {
+    match cache.channels().get(channel_id) {
+        Some(channel) if channel.kind == ChannelType::Dm => {
+            match channel.recipient_ids().as_slice() {
+                [user_id] => Subject::User(*user_id),
+                _ => Subject::Channel(channel_id),
+            }
+        }
+        _ => Subject::Channel(channel_id),
+    }
+}
+
+/// What `i` is about: the entry under the cursor of the panel that has the focus.
+fn details_subject(state: &UiState, cache: &Cache) -> Option<Subject> {
+    match state.focus {
+        Focus::Members => {
+            let targets = member_targets(state, cache);
+            let at = state.members_cursor.min(targets.len().saturating_sub(1));
+            targets.get(at).map(|(id, _)| Subject::User(*id))
+        }
+        // `i` writes there.
+        Focus::Messages => None,
+        Focus::Sidebar => {
+            let entries = sidebar::entries(cache, &state.expanded, &state.starred);
+            let index = sidebar::clamp(&entries, state.cursor)?;
+            match &entries[index] {
+                Entry::Guild { id, .. } => Some(Subject::Guild(*id)),
+                Entry::Dm { id, .. } | Entry::Channel { id, .. } | Entry::Thread { id, .. } => {
+                    Some(channel_subject(cache, *id))
+                }
+                Entry::Header(_) | Entry::Category(_) | Entry::Forum(_) => None,
+            }
+        }
+    }
+}
+
+fn navigate_members(action: Action, state: &mut UiState, cache: &Cache) {
+    let Some(last) = member_targets(state, cache).len().checked_sub(1) else {
+        return;
+    };
+    let half = usize::from(state.half_page());
+    let at = state.members_cursor.min(last);
+    state.members_cursor = match action {
+        Action::Down => (at + 1).min(last),
+        Action::Up => at.saturating_sub(1),
+        Action::Top => 0,
+        Action::Bottom => last,
+        Action::HalfPageDown => (at + half).min(last),
+        Action::HalfPageUp => at.saturating_sub(half),
+        _ => at,
+    };
+}
+
+/// Enter on a member: shows the DM with them, asking for it to be created if it does not
+/// exist yet.
+fn open_member_dm(state: &mut UiState, cache: &Cache) -> Option<Effect> {
+    let targets = member_targets(state, cache);
+    let Some((user_id, name)) = targets
+        .get(state.members_cursor.min(targets.len().saturating_sub(1)))
+        .cloned()
+    else {
+        state.error("no member to open");
+        return None;
+    };
+    if cache.users().current_user_id() == Some(user_id) {
+        state.error("that is you");
+        return None;
+    }
+    let existing = cache
+        .channels()
+        .private()
+        .into_iter()
+        .find(|c| c.recipient_ids() == [user_id]);
+    if let Some(channel) = existing {
+        let id = channel.id;
+        state.open(id);
+        return Some(Effect::Open(id));
+    }
+    state.info(format!("opening the DM with {name}…"));
+    Some(Effect::OpenDm { user_id, name })
 }
 
 fn navigate_sidebar(action: Action, state: &mut UiState, cache: &Cache) {
@@ -506,6 +704,112 @@ mod tests {
         apply(Action::ToggleMembers, &mut state, &cache);
         apply(Action::ToggleMembers, &mut state, &cache);
         assert!(!state.members_open);
+    }
+
+    #[test]
+    fn m_moves_to_the_members_and_enter_opens_the_dm_of_the_one_under_the_cursor() {
+        let cache = cache();
+        let mut state = UiState::default();
+        state.open(DM);
+        apply(Action::ToggleMembers, &mut state, &cache);
+        assert!(state.members_open);
+        assert_eq!(state.focus, Focus::Members);
+
+        // The DM has Friend, then you: you cannot open a DM with yourself.
+        apply(Action::Down, &mut state, &cache);
+        assert_eq!(state.members_cursor, 1);
+        apply(Action::Down, &mut state, &cache);
+        assert_eq!(state.members_cursor, 1, "stops on the last one");
+        assert_eq!(apply(Action::Activate, &mut state, &cache), None);
+        assert!(matches!(state.status, Some(crate::state::Status::Error(_))));
+
+        apply(Action::Up, &mut state, &cache);
+        state.current = Some(GENERAL);
+        state.current = Some(DM);
+        assert_eq!(
+            apply(Action::Activate, &mut state, &cache),
+            Some(Effect::Open(DM)),
+            "the DM with Friend exists already"
+        );
+        assert_eq!(state.focus, Focus::Messages);
+
+        // On the members already, `M` closes them.
+        apply(Action::ToggleMembers, &mut state, &cache);
+        apply(Action::ToggleMembers, &mut state, &cache);
+        assert!(!state.members_open);
+        assert_eq!(state.focus, Focus::Messages);
+    }
+
+    #[test]
+    fn a_member_without_a_dm_asks_for_it_to_be_created() {
+        let mut cache = cache();
+        cache
+            .messages_mut()
+            .insert_many([message(GENERAL, Some(GUILD), 1, "hi")]);
+        let mut state = UiState::default();
+        state.open(DM);
+        // Someone of a server list, who has no DM with you.
+        let update = serde_json::from_value(serde_json::json!({
+            "guild_id": "10", "id": "everyone", "member_count": 1, "online_count": 1,
+            "groups": [],
+            "ops": [{"op": "SYNC", "range": [0, 99], "items": [
+                {"member": {"user": {"id": "77", "username": "stranger"}}},
+            ]}],
+        }))
+        .unwrap();
+        cord_core::cache::ApplyEvent::apply(
+            &mut cache,
+            &cord_core::model::Event::GuildMemberListUpdate(Box::new(update)),
+        );
+        state.open(GENERAL);
+        apply(Action::ToggleMembers, &mut state, &cache);
+        assert_eq!(
+            apply(Action::Activate, &mut state, &cache),
+            Some(Effect::OpenDm {
+                user_id: Snowflake(77),
+                name: "stranger".to_owned()
+            })
+        );
+    }
+
+    #[test]
+    fn i_shows_the_profile_of_the_member_and_escape_closes_it() {
+        let cache = cache();
+        let mut state = UiState::default();
+        state.open(DM);
+        apply(Action::ToggleMembers, &mut state, &cache);
+        apply(Action::ShowDetails, &mut state, &cache);
+        assert!(state.info_open);
+        assert_eq!(state.subject, Some(Subject::User(Snowflake(2))));
+        assert_eq!(apply(Action::Download, &mut state, &cache), None);
+        assert!(state.info_open, "d does nothing on a profile");
+        apply(Action::Cancel, &mut state, &cache);
+        assert!(!state.info_open);
+        assert_eq!(state.subject, None);
+        assert_eq!(state.focus, Focus::Members, "back to the members");
+    }
+
+    #[test]
+    fn i_on_the_sidebar_shows_the_server_channel_or_profile_under_the_cursor() {
+        let cache = cache();
+        let mut state = UiState::default();
+        // The first entry is the DM with Friend.
+        apply(Action::ShowDetails, &mut state, &cache);
+        assert_eq!(state.subject, Some(Subject::User(Snowflake(2))));
+        apply(Action::CloseInfo, &mut state, &cache);
+        assert!(!state.info_open);
+
+        apply(Action::Down, &mut state, &cache);
+        apply(Action::ShowDetails, &mut state, &cache);
+        assert_eq!(state.subject, Some(Subject::Guild(GUILD)));
+        apply(Action::CloseInfo, &mut state, &cache);
+
+        apply(Action::Activate, &mut state, &cache);
+        apply(Action::FocusSidebar, &mut state, &cache);
+        apply(Action::Down, &mut state, &cache);
+        apply(Action::ShowDetails, &mut state, &cache);
+        assert_eq!(state.subject, Some(Subject::Channel(GENERAL)));
+        apply(Action::CloseInfo, &mut state, &cache);
     }
 
     #[test]
@@ -723,6 +1027,25 @@ mod tests {
     }
 
     #[test]
+    fn tab_completes_a_mention_while_writing() {
+        use crate::test_support::DM;
+        let cache = cache();
+        let mut state = UiState {
+            mode: Mode::Insert,
+            current: Some(DM),
+            ..UiState::default()
+        };
+        for c in "hi @fr".chars() {
+            apply(Action::Type(c), &mut state, &cache);
+        }
+        apply(Action::Complete, &mut state, &cache);
+        assert_eq!(state.input.text(), "hi @friend ");
+        // Without an `@word` before the cursor, Tab does nothing.
+        apply(Action::Complete, &mut state, &cache);
+        assert_eq!(state.input.text(), "hi @friend ");
+    }
+
+    #[test]
     fn help_takes_the_keys_until_closed() {
         let cache = cache();
         let mut state = UiState::default();
@@ -740,6 +1063,77 @@ mod tests {
         assert_eq!(apply(Action::Quit, &mut state, &cache), Some(Effect::Quit));
         apply(Action::CloseHelp, &mut state, &cache);
         assert!(!state.help_open);
+    }
+
+    #[test]
+    fn info_opens_on_the_selected_message_and_takes_the_keys_until_closed() {
+        let mut cache = cache();
+        cache
+            .messages_mut()
+            .insert_many([message(GENERAL, Some(GUILD), 1, "hi")]);
+        let mut state = UiState::default();
+        state.open(GENERAL);
+        apply(Action::ShowInfo, &mut state, &cache);
+        assert!(!state.info_open, "only in select mode");
+
+        apply(Action::Select, &mut state, &cache);
+        apply(Action::ShowInfo, &mut state, &cache);
+        assert!(state.info_open);
+        state.info_max_scroll.set(2);
+        for _ in 0..5 {
+            apply(Action::Down, &mut state, &cache);
+        }
+        assert_eq!(state.info_scroll, 2, "scrolls the details, up to their end");
+        assert_eq!(state.selected, Some(Snowflake(500)), "selection untouched");
+        assert_eq!(apply(Action::Quit, &mut state, &cache), Some(Effect::Quit));
+        apply(Action::CloseInfo, &mut state, &cache);
+        assert!(!state.info_open);
+        assert_eq!(state.mode, Mode::Select, "back to selecting");
+    }
+
+    #[test]
+    fn d_downloads_the_attachments_of_the_selected_message() {
+        let mut cache = cache();
+        let mut with_files = message(GENERAL, Some(GUILD), 1, "look");
+        with_files.attachments = serde_json::from_value(serde_json::json!([
+            {"id": "7", "filename": "a.png", "size": 1, "url": "https://cdn/a.png"},
+            {"id": "8", "filename": "b.txt", "size": 1, "url": "https://cdn/b.txt"}
+        ]))
+        .unwrap();
+        cache.messages_mut().insert_many([with_files]);
+        let mut state = UiState::default();
+        state.open(GENERAL);
+
+        assert_eq!(
+            apply(Action::Download, &mut state, &cache),
+            None,
+            "not selecting"
+        );
+        apply(Action::Select, &mut state, &cache);
+        let expected = Effect::Download(vec![
+            ("a.png".to_owned(), "https://cdn/a.png".to_owned()),
+            ("b.txt".to_owned(), "https://cdn/b.txt".to_owned()),
+        ]);
+        assert_eq!(
+            apply(Action::Download, &mut state, &cache),
+            Some(expected.clone())
+        );
+        apply(Action::ShowInfo, &mut state, &cache);
+        assert_eq!(
+            apply(Action::Download, &mut state, &cache),
+            Some(expected),
+            "also from the details"
+        );
+
+        cache.messages_mut().insert_many([{
+            let mut plain = message(GENERAL, Some(GUILD), 1, "no file");
+            plain.id = Snowflake(600);
+            plain
+        }]);
+        state.info_open = false;
+        state.selected = Some(Snowflake(600));
+        assert_eq!(apply(Action::Download, &mut state, &cache), None);
+        assert!(matches!(state.status, Some(crate::state::Status::Error(_))));
     }
 
     #[test]

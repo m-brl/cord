@@ -232,3 +232,44 @@ async fn set_status_patches_the_settings_proto() {
         .await
         .unwrap();
 }
+
+#[tokio::test]
+async fn downloads_a_file_without_the_api_headers() {
+    let server = MockServer::start().await;
+    let (client, _) = client(&server);
+    Mock::given(method("GET"))
+        .and(path("/attachments/1/a.png"))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(vec![1, 2, 3]))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/attachments/1/gone.png"))
+        .respond_with(ResponseTemplate::new(404))
+        .mount(&server)
+        .await;
+
+    let bytes = client
+        .download(&format!("{}/attachments/1/a.png", server.uri()))
+        .await
+        .unwrap();
+    assert_eq!(bytes, [1, 2, 3]);
+
+    let requests = server.received_requests().await.unwrap();
+    let headers = &requests[0].headers;
+    assert!(
+        headers.get("authorization").is_none(),
+        "the token must not leak"
+    );
+    assert!(headers.get("x-super-properties").is_none());
+    assert!(headers.get("user-agent").is_some());
+
+    let missing = client
+        .download(&format!("{}/attachments/1/gone.png", server.uri()))
+        .await;
+    assert!(
+        matches!(missing, Err(HttpError::Status { status: 404, .. })),
+        "{missing:?}"
+    );
+    let other = client.download("file:///etc/passwd").await;
+    assert!(matches!(other, Err(HttpError::Transport(_))), "{other:?}");
+}

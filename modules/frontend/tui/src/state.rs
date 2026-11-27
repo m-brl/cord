@@ -29,6 +29,18 @@ pub enum Focus {
     #[default]
     Sidebar,
     Messages,
+    /// The members window (`M`): pick someone to open their DM.
+    Members,
+}
+
+/// What the details window can be about, besides a message.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Subject {
+    /// The profile of a user.
+    User(Snowflake),
+    Guild(Snowflake),
+    /// A channel, thread or group DM.
+    Channel(Snowflake),
 }
 
 /// Whether older messages of the current channel can still be fetched.
@@ -228,10 +240,21 @@ pub struct UiState {
     pub completion: Option<Completion>,
     /// The members of the open channel are shown in the top right corner (`M`).
     pub members_open: bool,
+    /// The member under the cursor of the members window, counted among the members only
+    /// (headings are skipped).
+    pub members_cursor: usize,
     /// The help panel is shown over everything.
     pub help_open: bool,
     /// Lines the help panel is scrolled by.
     pub help_scroll: u16,
+    /// The details of the selected message are shown over everything.
+    pub info_open: bool,
+    /// With `info_open`: what the details are about, if not the selected message.
+    pub subject: Option<Subject>,
+    /// Lines the details window is scrolled by.
+    pub info_scroll: u16,
+    /// How far the details window can scroll, as measured by the last frame.
+    pub info_max_scroll: std::cell::Cell<u16>,
     /// The message under the cursor in select mode.
     pub selected: Option<Snowflake>,
     /// The message the next one answers.
@@ -259,6 +282,17 @@ impl UiState {
     pub fn open_help(&mut self) {
         self.help_open = true;
         self.help_scroll = 0;
+    }
+
+    /// Shows the details of a user, a server or a channel in the details window.
+    pub fn open_subject(&mut self, subject: Subject) {
+        self.subject = Some(subject);
+        self.open_info();
+    }
+
+    pub fn open_info(&mut self) {
+        self.info_open = true;
+        self.info_scroll = 0;
     }
 
     pub fn error(&mut self, text: impl Into<String>) {

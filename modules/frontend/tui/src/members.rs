@@ -165,6 +165,20 @@ fn private_rows(cache: &Cache, others: &[Snowflake], own: Status) -> Vec<Row> {
     rows
 }
 
+/// The members of `rows` the cursor can stop on: those whose user is known.
+pub fn selectable(rows: &[Row]) -> Vec<(Snowflake, &str)> {
+    rows.iter()
+        .filter_map(|row| match row {
+            Row::Member {
+                user_id: Some(id),
+                name,
+                ..
+            } => Some((*id, name.as_str())),
+            _ => None,
+        })
+        .collect()
+}
+
 /// The member of the open channel called `name` (display name or username, in any case,
 /// with or without a leading `@`), as (user id, display name).
 pub fn find(

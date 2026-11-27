@@ -1,15 +1,18 @@
 //! Text and styled lines from cache data. Pure: never draws.
 
 use cord_core::cache::Cache;
-use cord_core::model::{Channel, Message, Snowflake, Status};
+use cord_core::model::{Channel, ChannelType, Message, Snowflake, Status};
 use cord_gpg::{Armor, Authorship, armor};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 
-use crate::state::Reveal;
+use crate::members::Row;
+use crate::state::{Reveal, Subject};
 
 /// Width of the `HH:MM ` prefix, used to indent continuation lines.
 const TIME_WIDTH: usize = 6;
+
+const ACCENT: Color = Color::Cyan;
 
 const AUTHOR_COLORS: [Color; 6] = [
     Color::Cyan,
@@ -68,7 +71,7 @@ fn pgp_body(
         None => {
             let what = match kind {
                 Armor::Encrypted => "🔒 encrypted message — select it (s), then Enter to read",
-                Armor::Signed => "✍ signed message — select it (s), then Enter to verify",
+                Armor::Signed => "🔏 signed message — select it (s), then Enter to verify",
             };
             (vec![Span::styled(what, dim)], Vec::new())
         }
@@ -131,7 +134,10 @@ pub fn message_lines(
         Some(kind) => pgp_body(kind, reveal, &author),
         None => (
             Vec::new(),
-            message.content.lines().map(str::to_owned).collect(),
+            crate::mentions::incoming(cache, message, &message.content)
+                .lines()
+                .map(str::to_owned)
+                .collect(),
         ),
     };
     let mut text = text.into_iter();
@@ -162,19 +168,422 @@ pub fn message_lines(
         .collect()
 }
 
+/// Everything known of a message, for the details window: one line per fact, a label
+/// then its value. The signature is what `reveal` found, since it takes opening the
+/// message to know it.
+pub fn message_details(
+    cache: &Cache,
+    message: &Message,
+    reveal: Option<&Reveal>,
+    width: usize,
+) -> Vec<Line<'static>> {
+    let dim = Style::new().fg(Color::DarkGray);
+    let label = Style::new().fg(Color::Yellow);
+    let good = Style::new().fg(Color::Green).add_modifier(Modifier::BOLD);
+    let warn = Style::new().fg(Color::Yellow).add_modifier(Modifier::BOLD);
+    let bad = Style::new().fg(Color::Red).add_modifier(Modifier::BOLD);
+    // A value that does not fit goes on under itself, not under its label.
+    let row = |name: &str, value: String, style: Style| -> Vec<Line<'static>> {
+        let room = width.saturating_sub(LABEL_WIDTH).max(MIN_VALUE_WIDTH);
+        wrap(&value, room)
+            .into_iter()
+            .enumerate()
+            .map(|(i, part)| {
+                let name = if i == 0 { name } else { "" };
+                Line::from(vec![
+                    Span::styled(format!("{name:<LABEL_WIDTH$}"), label),
+                    Span::styled(part, style),
+                ])
+            })
+            .collect()
+    };
+    let plain = |name: &str, value: String| row(name, value, Style::new());
+    let heading = |title: &str| {
+        Line::styled(
+            title.to_owned(),
+            Style::new().fg(ACCENT).add_modifier(Modifier::BOLD),
+        )
+    };
+
+    let mut lines = vec![heading("Message")];
+    lines.extend(plain("id", message.id.to_string()));
+    lines.extend(plain("channel", channel_label(cache, message.channel_id)));
+    lines.extend(plain("sent", full_time(&message.timestamp)));
+    if let Some(edited) = &message.edited_timestamp {
+        lines.extend(plain("edited", full_time(edited)));
+    }
+    if message.pinned {
+        lines.extend(plain("pinned", "yes".to_owned()));
+    }
+
+    lines.push(Line::raw(""));
+    lines.push(heading("Author"));
+    lines.extend(plain("name", author_name(cache, message)));
+    lines.extend(plain("username", message.author.username.clone()));
+    lines.extend(plain("id", message.author.id.to_string()));
+
+    lines.push(Line::raw(""));
+    lines.push(heading("Signature"));
+    let pgp = |text: String, style: Style| row("pgp", text, style);
+    let signature = match armor(&message.content) {
+        None => pgp("none: not a PGP message".to_string(), dim),
+        Some(_) => match reveal {
+            None => pgp(
+                "PGP message, not opened yet: Enter verifies it".to_string(),
+                dim,
+            ),
+            Some(Reveal::Pending) => pgp("… opening".to_string(), dim),
+            Some(Reveal::Failed(why)) => pgp(format!("✘ cannot open: {why}"), bad),
+            Some(Reveal::BadSignature(why)) => pgp(format!("✘ BAD SIGNATURE ({why})"), bad),
+            Some(Reveal::Shown(revealed)) => match &revealed.authorship {
+                Authorship::Unsigned => pgp("not signed".to_string(), dim),
+                Authorship::Verified { signer } => pgp(format!("✔ signed by {signer}"), good),
+                Authorship::NotLinked {
+                    signer,
+                    fingerprint,
+                } => {
+                    let mut lines = pgp(
+                        format!(
+                            "⚠ signed by {signer}, a key not linked to {}",
+                            author_name(cache, message)
+                        ),
+                        warn,
+                    );
+                    lines.extend(plain("key", fingerprint.to_string()));
+                    lines
+                }
+                Authorship::UnknownKey { key_id } => pgp(
+                    format!("? signed with key {key_id}, which is not in your keyring"),
+                    warn,
+                ),
+            },
+        },
+    };
+    lines.extend(signature);
+
+    lines.push(Line::raw(""));
+    lines.push(heading(&format!(
+        "Attachments ({})",
+        message.attachments.len()
+    )));
+    if message.attachments.is_empty() {
+        lines.push(Line::styled("none", dim));
+    }
+    for attachment in &message.attachments {
+        let mut facts = vec![human_size(attachment.size)];
+        facts.extend(attachment.content_type.clone());
+        if let Some((w, h)) = attachment.width.zip(attachment.height) {
+            // ASCII on purpose: `×` is ambiguous-width, and some terminals draw it on two
+            // columns, which shifts the rest of the line.
+            facts.push(format!("{w}x{h}"));
+        }
+        let name = Style::new().add_modifier(Modifier::BOLD);
+        let mut named = wrap(&attachment.filename, width.max(MIN_VALUE_WIDTH));
+        // The facts follow the name on its last line, or go on one of their own.
+        let facts = format!("  {}", facts.join(", "));
+        let last = named.pop().unwrap_or_default();
+        lines.extend(named.into_iter().map(|part| Line::styled(part, name)));
+        if last.chars().count() + facts.chars().count() <= width {
+            lines.push(Line::from(vec![
+                Span::styled(last, name),
+                Span::styled(facts, dim),
+            ]));
+        } else {
+            lines.push(Line::styled(last, name));
+            lines.push(Line::styled(facts.trim_start().to_owned(), dim));
+        }
+        let room = width.saturating_sub(2).max(MIN_VALUE_WIDTH);
+        lines.extend(
+            wrap(&attachment.url, room)
+                .into_iter()
+                .map(|part| Line::styled(format!("  {part}"), Style::new().fg(Color::Blue))),
+        );
+    }
+    lines
+}
+
+/// A `label  value` row of the details window; a value that does not fit goes on under
+/// itself.
+fn detail_rows(width: usize, name: &str, value: String) -> Vec<Line<'static>> {
+    let room = width.saturating_sub(LABEL_WIDTH).max(MIN_VALUE_WIDTH);
+    wrap(&value, room)
+        .into_iter()
+        .enumerate()
+        .map(|(i, part)| {
+            let name = if i == 0 { name } else { "" };
+            Line::from(vec![
+                Span::styled(
+                    format!("{name:<LABEL_WIDTH$}"),
+                    Style::new().fg(Color::Yellow),
+                ),
+                Span::raw(part),
+            ])
+        })
+        .collect()
+}
+
+fn detail_heading(title: &str) -> Line<'static> {
+    Line::styled(
+        title.to_owned(),
+        Style::new().fg(ACCENT).add_modifier(Modifier::BOLD),
+    )
+}
+
+/// What the details window shows of a user, a server or a channel, from what the cache
+/// knows. `rows` is the member list of the open channel.
+pub fn subject_details(
+    cache: &Cache,
+    subject: Subject,
+    rows: &[Row],
+    width: usize,
+) -> Vec<Line<'static>> {
+    match subject {
+        Subject::User(id) => profile_details(cache, id, rows, width),
+        Subject::Guild(id) => guild_details(cache, id, width),
+        Subject::Channel(id) => channel_details(cache, id, width),
+    }
+}
+
+fn profile_details(
+    cache: &Cache,
+    user_id: Snowflake,
+    rows: &[Row],
+    width: usize,
+) -> Vec<Line<'static>> {
+    let row = |name: &str, value: String| detail_rows(width, name, value);
+    let member = rows.iter().find_map(|r| match r {
+        Row::Member {
+            user_id: Some(id),
+            name,
+            username,
+            status,
+        } if *id == user_id => Some((name.clone(), username.clone(), *status)),
+        _ => None,
+    });
+    let user = cache.users().get(user_id);
+    let (name, username, status) = member.unwrap_or_else(|| {
+        (
+            user.map_or_else(|| user_id.to_string(), |u| u.display_name().to_owned()),
+            user.map(|u| u.username.clone()).unwrap_or_default(),
+            cache.presences().status(user_id),
+        )
+    });
+    let mut lines = vec![detail_heading("Profile")];
+    lines.extend(row("name", name));
+    if !username.is_empty() {
+        lines.extend(row("username", username));
+    }
+    lines.push(Line::from(vec![
+        Span::styled(
+            format!("{:<LABEL_WIDTH$}", "status"),
+            Style::new().fg(Color::Yellow),
+        ),
+        Span::styled("● ", Style::new().fg(status_color(status))),
+        Span::raw(status_label(status)),
+    ]));
+    if let Some(global) = user.and_then(|u| u.global_name.clone()) {
+        lines.extend(row("global name", global));
+    }
+    if user.is_some_and(|u| u.bot) {
+        lines.extend(row("bot", "yes".to_owned()));
+    }
+    lines.extend(row("id", user_id.to_string()));
+    lines.extend(row("created", date_of(user_id.timestamp_ms())));
+    lines
+}
+
+fn guild_details(cache: &Cache, guild_id: Snowflake, width: usize) -> Vec<Line<'static>> {
+    let row = |name: &str, value: String| detail_rows(width, name, value);
+    let mut lines = vec![detail_heading("Server")];
+    let Some(guild) = cache.guilds().get(guild_id) else {
+        lines.extend(row("id", guild_id.to_string()));
+        return lines;
+    };
+    lines.extend(row("name", guild.name.clone()));
+    if let Some(owner) = guild.owner_id {
+        let name = cache
+            .display_name(Some(guild_id), owner)
+            .map_or_else(|| owner.to_string(), str::to_owned);
+        lines.extend(row("owner", name));
+    }
+    if let Some(count) = guild.member_count {
+        lines.extend(row("members", count.to_string()));
+    }
+    let channels = cache.channels().in_guild(guild_id);
+    let threads = channels.iter().filter(|c| c.kind.is_thread()).count();
+    lines.extend(row(
+        "channels",
+        format!("{} ({threads} threads)", channels.len() - threads),
+    ));
+    lines.extend(row("roles", guild.roles.len().to_string()));
+    lines.extend(row("id", guild_id.to_string()));
+    lines.extend(row("created", date_of(guild_id.timestamp_ms())));
+    lines
+}
+
+fn channel_details(cache: &Cache, channel_id: Snowflake, width: usize) -> Vec<Line<'static>> {
+    let row = |name: &str, value: String| detail_rows(width, name, value);
+    let mut lines = vec![detail_heading("Channel")];
+    let Some(channel) = cache.channels().get(channel_id) else {
+        lines.extend(row("id", channel_id.to_string()));
+        return lines;
+    };
+    let name = match channel.guild_id {
+        Some(_) => format!("#{}", channel.name.as_deref().unwrap_or("?")),
+        None => dm_name(cache, channel),
+    };
+    lines.extend(row("name", name));
+    lines.extend(row("kind", channel_kind(channel.kind).to_owned()));
+    if let Some(guild) = channel.guild_id.and_then(|id| cache.guilds().get(id)) {
+        lines.extend(row("server", guild.name.clone()));
+    }
+    if let Some(parent) = channel.parent_id.and_then(|id| cache.channels().get(id)) {
+        let label = if channel.kind.is_thread() {
+            "in"
+        } else {
+            "category"
+        };
+        lines.extend(row(label, parent.name.clone().unwrap_or_default()));
+    }
+    if let Some(topic) = channel.topic.as_deref().filter(|t| !t.is_empty()) {
+        lines.extend(row("topic", topic.to_owned()));
+    }
+    if channel.nsfw {
+        lines.extend(row("nsfw", "yes".to_owned()));
+    }
+    if channel.kind.is_private() {
+        let me = cache.users().current_user_id();
+        let names: Vec<_> = channel
+            .recipient_ids()
+            .into_iter()
+            .chain(me)
+            .map(|id| {
+                cache
+                    .display_name(None, id)
+                    .map_or_else(|| id.to_string(), str::to_owned)
+            })
+            .collect();
+        lines.extend(row("members", names.join(", ")));
+    }
+    lines.extend(row("id", channel_id.to_string()));
+    lines.extend(row("created", date_of(channel_id.timestamp_ms())));
+    lines
+}
+
+fn channel_kind(kind: ChannelType) -> &'static str {
+    match kind {
+        ChannelType::GuildText => "text",
+        ChannelType::Dm => "direct message",
+        ChannelType::GuildVoice => "voice",
+        ChannelType::GroupDm => "group DM",
+        ChannelType::GuildCategory => "category",
+        ChannelType::GuildAnnouncement => "announcements",
+        ChannelType::AnnouncementThread | ChannelType::PublicThread => "thread",
+        ChannelType::PrivateThread => "private thread",
+        ChannelType::GuildStageVoice => "stage",
+        ChannelType::GuildDirectory => "directory",
+        ChannelType::GuildForum => "forum",
+        ChannelType::GuildMedia => "media",
+        ChannelType::Unknown(_) => "unknown",
+    }
+}
+
+/// `2026-01-01` (UTC) from a Unix time in milliseconds.
+fn date_of(unix_ms: u64) -> String {
+    // Days since 1970-01-01 to a calendar date (Howard Hinnant's civil_from_days).
+    let days = i64::try_from(unix_ms / 86_400_000).unwrap_or(0) + 719_468;
+    let era = days.div_euclid(146_097);
+    let day_of_era = days.rem_euclid(146_097);
+    let year_of_era =
+        (day_of_era - day_of_era / 1_460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    let mp = (5 * day_of_year + 2) / 153;
+    let day = day_of_year - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = year_of_era + era * 400 + i64::from(month <= 2);
+    format!("{year:04}-{month:02}-{day:02}")
+}
+
+/// Width of the label column of the details window.
+const LABEL_WIDTH: usize = 11;
+/// Narrowest a value is wrapped to, however small the window.
+const MIN_VALUE_WIDTH: usize = 10;
+
+/// Cuts `text` into lines of at most `width` chars: at spaces when it can, in the middle
+/// of a word (a url, a fingerprint) when it must. Never empty.
+fn wrap(text: &str, width: usize) -> Vec<String> {
+    let width = width.max(1);
+    let mut lines = Vec::new();
+    let mut current = String::new();
+    for word in text.split(' ') {
+        let mut word: Vec<char> = word.chars().collect();
+        let used = current.chars().count();
+        if used > 0 && used + 1 + word.len() <= width {
+            current.push(' ');
+        } else if used > 0 {
+            lines.push(std::mem::take(&mut current));
+        }
+        while word.len() > width {
+            let rest = word.split_off(width);
+            lines.push(word.into_iter().collect());
+            word = rest;
+        }
+        current.extend(word);
+    }
+    lines.push(current);
+    lines
+}
+
+/// `2026-01-01 12:34:56 +00:00` from an ISO-8601 timestamp, or the text as it came.
+fn full_time(timestamp: &str) -> String {
+    match (timestamp.get(..10), timestamp.get(11..19)) {
+        (Some(date), Some(clock)) => {
+            let zone = timestamp.get(19..).map(|rest| {
+                // Drops the fraction of a second, keeps `Z` or `+hh:mm`.
+                let at = rest.find(['Z', '+', '-']).unwrap_or(rest.len());
+                match &rest[at..] {
+                    "Z" | "" => "UTC",
+                    zone => zone,
+                }
+            });
+            format!("{date} {clock} {}", zone.unwrap_or("UTC"))
+        }
+        _ => timestamp.to_owned(),
+    }
+}
+
+/// `1.5 MB`, `812 B`.
+fn human_size(bytes: u64) -> String {
+    const UNITS: [&str; 4] = ["KB", "MB", "GB", "TB"];
+    if bytes < 1024 {
+        return format!("{bytes} B");
+    }
+    let mut value = bytes as f64 / 1024.0;
+    let mut unit = 0;
+    while value >= 1024.0 && unit + 1 < UNITS.len() {
+        value /= 1024.0;
+        unit += 1;
+    }
+    format!("{value:.1} {}", UNITS[unit])
+}
+
 /// `Author: content` on one line, for notifications.
 pub fn message_preview(cache: &Cache, message: &Message) -> String {
     let content = match armor(&message.content) {
-        Some(Armor::Encrypted) => "🔒 encrypted message",
-        Some(Armor::Signed) => "✍ signed message",
-        None => message.content.lines().next().unwrap_or_default(),
+        Some(Armor::Encrypted) => "🔒 encrypted message".to_owned(),
+        Some(Armor::Signed) => "🔏 signed message".to_owned(),
+        None => crate::mentions::incoming(cache, message, &message.content)
+            .lines()
+            .next()
+            .unwrap_or_default()
+            .to_owned(),
     };
     format!("{}: {content}", author_name(cache, message))
 }
 
 fn author_name(cache: &Cache, message: &Message) -> String {
     cache
-        .display_name(message.guild_id, message.author.id)
+        .display_name(crate::mentions::guild_of(cache, message), message.author.id)
         .unwrap_or(&message.author.username)
         .to_owned()
 }
@@ -252,6 +661,129 @@ mod tests {
             lines.iter().map(text).collect::<Vec<_>>(),
             ["12:34 Friend: one", "      two (edited)"]
         );
+    }
+
+    #[test]
+    fn details_list_author_time_signature_and_attachments() {
+        let mut msg = message(DM, None, 2, "hi");
+        msg.attachments = serde_json::from_value(serde_json::json!([
+            {"id": "7", "filename": "a.png", "size": 1536, "url": "https://cdn/a.png",
+             "content_type": "image/png", "width": 10, "height": 20}
+        ]))
+        .unwrap();
+        let lines: Vec<_> = message_details(&cache(), &msg, None, 80)
+            .iter()
+            .map(text)
+            .collect();
+        for expected in [
+            "id         500",
+            "sent       2026-01-01 12:34:56 +00:00",
+            "name       Friend",
+            "id         2",
+            "none: not a PGP message",
+            "Attachments (1)",
+            "a.png  1.5 KB, image/png, 10x20",
+            "  https://cdn/a.png",
+        ] {
+            assert!(
+                lines.iter().any(|l| l == expected || l.contains(expected)),
+                "{expected:?} missing in {lines:#?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_long_value_goes_on_under_itself_not_under_its_label() {
+        let fingerprint = "C9CACF35EC318DA248F0E616E8FDA67D1BDD55F8".parse().unwrap();
+        let msg = message(DM, None, 2, ARMOR);
+        let reveal = shown(cord_gpg::Authorship::NotLinked {
+            signer: "Mallory <mallory@example.com>".to_owned(),
+            fingerprint,
+        });
+        let lines: Vec<_> = message_details(&cache(), &msg, Some(&reveal), 40)
+            .iter()
+            .map(text)
+            .collect();
+        let at = lines.iter().position(|l| l.starts_with("pgp")).unwrap();
+        assert_eq!(
+            lines[at..at + 4],
+            [
+                "pgp        ⚠ signed by Mallory",
+                "           <mallory@example.com>, a key",
+                "           not linked to Friend",
+                "key        C9CACF35EC318DA248F0E616E8FDA",
+            ]
+        );
+        assert_eq!(lines[at + 4], "           67D1BDD55F8");
+    }
+
+    #[test]
+    fn server_and_channel_details_name_what_they_are_about() {
+        use crate::test_support::{GENERAL, GUILD};
+        let cache = crate::test_support::cache();
+        let text = |subject| {
+            subject_details(&cache, subject, &[], 50)
+                .iter()
+                .map(|l| l.to_string())
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        let guild = text(Subject::Guild(GUILD));
+        assert!(
+            guild.contains("Server") && guild.contains("created"),
+            "{guild}"
+        );
+        let channel = text(Subject::Channel(GENERAL));
+        for expected in ["Channel", "#general", "text", "server"] {
+            assert!(channel.contains(expected), "{channel}");
+        }
+    }
+
+    #[test]
+    fn dates_come_from_unix_milliseconds() {
+        assert_eq!(date_of(0), "1970-01-01");
+        assert_eq!(date_of(951_782_400_000), "2000-02-29");
+        assert_eq!(date_of(1_767_225_600_000), "2026-01-01");
+    }
+
+    #[test]
+    fn the_profile_names_the_member_and_dates_the_account() {
+        let cache = crate::test_support::cache();
+        let rows = crate::members::rows(&cache, crate::test_support::DM, Status::Dnd).unwrap();
+        let text: Vec<String> = subject_details(&cache, Subject::User(Snowflake(2)), &rows, 50)
+            .iter()
+            .map(|l| l.to_string())
+            .collect();
+        let text = text.join("\n");
+        for expected in ["Profile", "Friend", "id", "created"] {
+            assert!(text.contains(expected), "{text}");
+        }
+    }
+
+    #[test]
+    fn wrap_breaks_at_spaces_then_inside_long_words() {
+        assert_eq!(wrap("ab cd ef", 5), ["ab cd", "ef"]);
+        assert_eq!(wrap("abcdefgh", 3), ["abc", "def", "gh"]);
+        assert_eq!(wrap("", 3), [""]);
+    }
+
+    #[test]
+    fn details_tell_what_the_signature_is() {
+        let msg = message(DM, None, 2, ARMOR);
+        let details = |reveal: Option<&Reveal>| {
+            message_details(&cache(), &msg, reveal, 80)
+                .iter()
+                .map(text)
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        assert!(details(None).contains("not opened yet"));
+        let verified = shown(cord_gpg::Authorship::Verified {
+            signer: "Friend".to_owned(),
+        });
+        assert!(details(Some(&verified)).contains("✔ signed by Friend"));
+        let unsigned = shown(cord_gpg::Authorship::Unsigned);
+        assert!(details(Some(&unsigned)).contains("not signed"));
     }
 
     #[test]

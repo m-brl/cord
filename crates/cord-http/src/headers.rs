@@ -52,6 +52,11 @@ impl DefaultHeaders {
         }
     }
 
+    /// The browser's user agent.
+    pub fn user_agent(&self) -> &str {
+        &self.user_agent
+    }
+
     pub fn to_vec(&self) -> Vec<(String, String)> {
         let token = self
             .token
