@@ -1,0 +1,20 @@
+[package]
+name = "cord-state"
+description = "Local state of cord (token, starred conversations), in SQLite"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+cord-auth.workspace = true
+cord-model.workspace = true
+async-trait.workspace = true
+rusqlite.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+tokio.workspace = true
+
+[lints]
+workspace = true

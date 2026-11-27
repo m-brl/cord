@@ -1,0 +1,56 @@
+//! Command-line frontend: `cord-cli <command>`.
+//!
+//! Each invocation connects, runs one command and exits.
+//!
+//! - `count`: loads the new messages into the cache (on disk, like the TUI) and prints
+//!   how many unread messages there are.
+//!
+//! Logging is controlled by `RUST_LOG` (default `warn`).
+
+mod commands;
+mod error;
+mod logging;
+mod session;
+
+use std::process::ExitCode;
+
+use crate::commands::Command;
+
+const USAGE: &str = "usage: cord-cli <command>\n\ncommands:\n  count    load new messages and print the number of unread ones";
+
+#[tokio::main]
+async fn main() -> ExitCode {
+    logging::init();
+
+    let command = match Command::parse(std::env::args().skip(1)) {
+        Ok(command) => command,
+        Err(error) => {
+            eprintln!("error: {error}\n\n{USAGE}");
+            return ExitCode::from(2);
+        }
+    };
+
+    let state = match cord_core::open_state_db() {
+        Ok(state) => state,
+        Err(error) => {
+            eprintln!("error: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    // No token yet: log in by scanning a QR code.
+    if let Err(error) =
+        cord_core::ensure_token(&state, |step| eprintln!("{}\n", step.describe())).await
+    {
+        eprintln!("error: {error}");
+        return ExitCode::FAILURE;
+    }
+
+    match session::run(command, state).await {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("error: {error}");
+            ExitCode::FAILURE
+        }
+    }
+}

@@ -1,5 +1,5 @@
 {
-  description = "tuicord — a Discord client core in Rust";
+  description = "cord — a Discord client core in Rust";
 
   inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
 

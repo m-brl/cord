@@ -1,0 +1,535 @@
+//! Drawing. Reads the state and the cache; the only output is the frame.
+
+use cord_core::cache::Cache;
+use ratatui::Frame;
+use ratatui::layout::{Constraint, Layout, Position, Rect};
+use ratatui::style::{Color, Modifier, Style};
+use ratatui::text::{Line, Span};
+use ratatui::widgets::{Block, Clear, List, ListItem, ListState, Paragraph, Wrap};
+
+use crate::format;
+use crate::help;
+use crate::sidebar::{self, Entry, Marker};
+use crate::state::{Focus, History, Mode, Status, UiState, Viewport};
+
+const SIDEBAR_WIDTH: u16 = 28;
+const ACCENT: Color = Color::Cyan;
+const MAX_INPUT_LINES: usize = 8;
+const MAX_COMPLETIONS: u16 = 8;
+
+/// Draws everything; returns the measures of the message view, for scrolling.
+pub fn draw(frame: &mut Frame<'_>, state: &UiState, cache: &Cache) -> Viewport {
+    let [side, main] = Layout::horizontal([Constraint::Length(SIDEBAR_WIDTH), Constraint::Min(0)])
+        .areas(frame.area());
+    let [header, messages, input, status] = Layout::vertical([
+        Constraint::Length(1),
+        Constraint::Min(0),
+        Constraint::Length(input_height(state)),
+        Constraint::Length(1),
+    ])
+    .areas(main);
+
+    let [side, presence] =
+        Layout::vertical([Constraint::Min(0), Constraint::Length(1)]).areas(side);
+    draw_sidebar(frame, side, state, cache);
+    draw_presence(frame, presence, state);
+    draw_header(frame, header, state, cache);
+    let viewport = draw_messages(frame, messages, state, cache);
+    draw_input(frame, input, state);
+    draw_status(frame, status, state);
+    draw_completions(frame, main, status, state);
+    draw_search_results(frame, main, status, state, cache);
+    if state.help_open {
+        draw_help(frame, frame.area(), state);
+    }
+    viewport
+}
+
+fn panel<'a>(title: impl Into<Line<'a>>, active: bool) -> Block<'a> {
+    let style = if active {
+        Style::new().fg(ACCENT)
+    } else {
+        Style::new().fg(Color::DarkGray)
+    };
+    Block::bordered().title(title).border_style(style)
+}
+
+fn draw_sidebar(frame: &mut Frame<'_>, area: Rect, state: &UiState, cache: &Cache) {
+    let entries = sidebar::entries(cache, &state.expanded, &state.starred);
+    let items: Vec<_> = entries.iter().map(|e| sidebar_item(e, state)).collect();
+    let active = state.focus == Focus::Sidebar && state.mode == Mode::Normal;
+    let list = List::new(items)
+        .block(panel("cord", active))
+        .highlight_style(Style::new().add_modifier(Modifier::REVERSED));
+    let mut list_state = ListState::default()
+        .with_offset(state.sidebar_offset.get())
+        .with_selected(sidebar::clamp(&entries, state.cursor));
+    frame.render_stateful_widget(list, area, &mut list_state);
+    state.sidebar_offset.set(list_state.offset());
+}
+
+/// Your status, in the bottom left corner: a colored dot and its name.
+fn draw_presence(frame: &mut Frame<'_>, area: Rect, state: &UiState) {
+    let Some(status) = state.presence else {
+        return;
+    };
+    let line = Line::from(vec![
+        Span::raw(" "),
+        Span::styled("●", Style::new().fg(format::status_color(status))),
+        Span::raw(format!(
+            " {}",
+            format::status_line(status, state.custom_status.as_deref())
+        )),
+    ]);
+    frame.render_widget(line, area);
+}
+
+fn sidebar_item<'a>(entry: &'a Entry, state: &UiState) -> ListItem<'a> {
+    let line = match entry {
+        Entry::Header(title) => Line::styled(
+            *title,
+            Style::new()
+                .fg(Color::DarkGray)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Entry::Category(name) => {
+            Line::styled(format!("  {name}"), Style::new().fg(Color::DarkGray))
+        }
+        Entry::Forum(name) => {
+            Line::styled(format!("   ▤ {name}"), Style::new().fg(Color::DarkGray))
+        }
+        Entry::Thread { id, name, marker } => {
+            named("     ↳ ", name, *marker, state.current == Some(*id))
+        }
+        Entry::Dm { id, name, marker } => named(" ", name, *marker, state.current == Some(*id)),
+        Entry::Channel { id, name, marker } => {
+            named("   #", name, *marker, state.current == Some(*id))
+        }
+        Entry::Guild {
+            name,
+            expanded,
+            marker,
+            ..
+        } => named(if *expanded { "▾ " } else { "▸ " }, name, *marker, false),
+    };
+    ListItem::new(line)
+}
+
+/// `prefix name` with its unread marker; the open channel is highlighted.
+fn named<'a>(prefix: &'a str, name: &'a str, marker: Marker, current: bool) -> Line<'a> {
+    let mut style = Style::new();
+    if current {
+        style = style.fg(ACCENT);
+    }
+    if marker != Marker::None {
+        style = style.add_modifier(Modifier::BOLD);
+    }
+    let mut spans = vec![Span::styled(prefix, style), Span::styled(name, style)];
+    match marker {
+        Marker::Mentions(count) => spans.push(Span::styled(
+            format!(" @{count}"),
+            Style::new().fg(Color::Red).add_modifier(Modifier::BOLD),
+        )),
+        Marker::Unread => spans.push(Span::raw(" •")),
+        Marker::None => {}
+    }
+    Line::from(spans)
+}
+
+fn draw_header(frame: &mut Frame<'_>, area: Rect, state: &UiState, cache: &Cache) {
+    let Some(channel_id) = state.current else {
+        return;
+    };
+    let mut spans = vec![Span::styled(
+        format::channel_label(cache, channel_id),
+        Style::new().add_modifier(Modifier::BOLD),
+    )];
+    let topic = cache
+        .channels()
+        .get(channel_id)
+        .and_then(|c| c.topic.as_deref())
+        .filter(|t| !t.is_empty());
+    if let Some(topic) = topic {
+        let first_line = topic.lines().next().unwrap_or_default();
+        spans.push(Span::styled(
+            format!(" — {first_line}"),
+            Style::new().fg(Color::DarkGray),
+        ));
+    }
+    frame.render_widget(Line::from(spans), area);
+}
+
+fn draw_messages(frame: &mut Frame<'_>, area: Rect, state: &UiState, cache: &Cache) -> Viewport {
+    let active = state.focus == Focus::Messages && state.mode == Mode::Normal;
+    let title = match state.history {
+        History::Loading => "messages (loading older…)",
+        History::Exhausted if state.scroll > 0 => "messages (start)",
+        _ => "messages",
+    };
+    let block = panel(title, active);
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+
+    let Some(channel_id) = state.current else {
+        let hint = if state.ready {
+            "select a channel: j/k to move, l to open"
+        } else {
+            "connecting…"
+        };
+        frame.render_widget(
+            Paragraph::new(hint).style(Style::new().fg(Color::DarkGray)),
+            inner,
+        );
+        return Viewport {
+            height: inner.height,
+            max_scroll: 0,
+        };
+    };
+
+    let lines: Vec<_> = cache
+        .messages()
+        .in_channel(channel_id)
+        .flat_map(|m| format::message_lines(cache, m))
+        .collect();
+    let paragraph = Paragraph::new(lines).wrap(Wrap { trim: false });
+    let total = u16::try_from(paragraph.line_count(inner.width)).unwrap_or(u16::MAX);
+    let max_scroll = total.saturating_sub(inner.height);
+    // Bottom-anchored: `scroll` counts lines up from the newest message.
+    let offset = max_scroll - state.scroll.min(max_scroll);
+    frame.render_widget(paragraph.scroll((offset, 0)), inner);
+    Viewport {
+        height: inner.height,
+        max_scroll,
+    }
+}
+
+/// The message box grows with its lines, up to `MAX_INPUT_LINES`.
+fn input_height(state: &UiState) -> u16 {
+    let lines = state.input.line_count().clamp(1, MAX_INPUT_LINES);
+    lines as u16 + 2
+}
+
+/// "message", followed by the files that go with it.
+fn input_title(state: &UiState) -> String {
+    if state.attachments.is_empty() {
+        return "message".to_owned();
+    }
+    let names: Vec<_> = state
+        .attachments
+        .iter()
+        .map(|p| {
+            p.file_name()
+                .map_or_else(|| p.to_string_lossy(), |n| n.to_string_lossy())
+        })
+        .collect();
+    format!("message + {}", names.join(", "))
+}
+
+fn draw_input(frame: &mut Frame<'_>, area: Rect, state: &UiState) {
+    let insert = state.mode == Mode::Insert;
+    let block = panel(input_title(state), insert);
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    if state.input.is_empty() && !insert {
+        let hint = if state.current.is_some() {
+            "i to write"
+        } else {
+            ""
+        };
+        frame.render_widget(
+            Paragraph::new(hint).style(Style::new().fg(Color::DarkGray)),
+            inner,
+        );
+        return;
+    }
+    let (line, col) = state.input.line_col();
+    let line = u16::try_from(line).unwrap_or(u16::MAX);
+    let col = u16::try_from(col).unwrap_or(u16::MAX);
+    // Keeps the cursor in view on long or numerous lines.
+    let top = line.saturating_sub(inner.height.saturating_sub(1));
+    let left = col.saturating_sub(inner.width.saturating_sub(1));
+    frame.render_widget(
+        Paragraph::new(state.input.text()).scroll((top, left)),
+        inner,
+    );
+    if insert {
+        frame.set_cursor_position(Position::new(inner.x + col - left, inner.y + line - top));
+    }
+}
+
+/// The candidates of the Tab completion, listed above the command line.
+fn draw_completions(frame: &mut Frame<'_>, main: Rect, status: Rect, state: &UiState) {
+    let Some(completion) = state.completion.as_ref().filter(|c| c.candidates.len() > 1) else {
+        return;
+    };
+    let height = u16::try_from(completion.candidates.len())
+        .unwrap_or(u16::MAX)
+        .min(MAX_COMPLETIONS)
+        .min(status.y.saturating_sub(main.y));
+    let area = Rect::new(main.x, status.y - height, main.width, height);
+    let items: Vec<_> = completion
+        .candidates
+        .iter()
+        .map(|c| ListItem::new(c.label.as_str()))
+        .collect();
+    let list = List::new(items)
+        .style(Style::new().bg(Color::Black))
+        .highlight_style(Style::new().fg(Color::Black).bg(ACCENT));
+    let mut list_state = ListState::default().with_selected(completion.selected);
+    frame.render_widget(Clear, area);
+    frame.render_stateful_widget(list, area, &mut list_state);
+}
+
+/// The results of the `/` search, listed above the status line.
+fn draw_search_results(
+    frame: &mut Frame<'_>,
+    main: Rect,
+    status: Rect,
+    state: &UiState,
+    cache: &Cache,
+) {
+    if state.mode != Mode::Search {
+        return;
+    }
+    let hits = crate::search::results(cache, state.search.text());
+    if hits.is_empty() {
+        return;
+    }
+    let height = u16::try_from(hits.len())
+        .unwrap_or(u16::MAX)
+        .min(MAX_COMPLETIONS)
+        .min(status.y.saturating_sub(main.y));
+    let area = Rect::new(main.x, status.y - height, main.width, height);
+    let items: Vec<_> = hits
+        .iter()
+        .map(|h| ListItem::new(h.label.as_str()))
+        .collect();
+    let list = List::new(items)
+        .style(Style::new().bg(Color::Black))
+        .highlight_style(Style::new().fg(Color::Black).bg(ACCENT));
+    let mut list_state = ListState::default().with_selected(Some(state.search_selected));
+    frame.render_widget(Clear, area);
+    frame.render_stateful_widget(list, area, &mut list_state);
+}
+
+/// The help panel, centered over the whole screen.
+fn draw_help(frame: &mut Frame<'_>, screen: Rect, state: &UiState) {
+    let sections = help::sections();
+    let key_width = sections
+        .iter()
+        .flat_map(|s| s.rows.iter().map(|(keys, _)| keys.chars().count()))
+        .max()
+        .unwrap_or(0);
+    let mut lines = Vec::new();
+    for section in &sections {
+        lines.push(Line::styled(
+            section.title,
+            Style::new().fg(ACCENT).add_modifier(Modifier::BOLD),
+        ));
+        for (keys, what) in &section.rows {
+            lines.push(Line::from(vec![
+                Span::styled(
+                    format!("  {keys:<key_width$}  "),
+                    Style::new().fg(Color::Yellow),
+                ),
+                Span::raw(what.as_str()),
+            ]));
+        }
+        lines.push(Line::raw(""));
+    }
+    let width = u16::try_from(key_width + 60)
+        .unwrap_or(u16::MAX)
+        .min(screen.width);
+    let height = u16::try_from(lines.len() + 2)
+        .unwrap_or(u16::MAX)
+        .min(screen.height);
+    let area = Rect::new(
+        screen.x + (screen.width - width) / 2,
+        screen.y + (screen.height - height) / 2,
+        width,
+        height,
+    );
+    let block = panel("help - Esc closes, j k scroll", true);
+    frame.render_widget(Clear, area);
+    frame.render_widget(
+        Paragraph::new(lines)
+            .block(block)
+            .scroll((state.help_scroll, 0)),
+        area,
+    );
+}
+
+fn draw_status(frame: &mut Frame<'_>, area: Rect, state: &UiState) {
+    let (label, color) = match state.mode {
+        Mode::Normal => (" NORMAL ", Color::Blue),
+        Mode::Insert => (" INSERT ", Color::Green),
+        Mode::Command => (" COMMAND ", Color::Magenta),
+        Mode::Search => (" SEARCH ", Color::Yellow),
+    };
+    let mut spans = vec![
+        Span::styled(
+            label,
+            Style::new()
+                .fg(Color::Black)
+                .bg(color)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::raw(" "),
+    ];
+    let typed = match state.mode {
+        Mode::Command => Some((':', &state.command)),
+        Mode::Search => Some(('/', &state.search)),
+        _ => None,
+    };
+    if let Some((sigil, field)) = typed {
+        spans.push(Span::raw(format!("{sigil}{}", field.text())));
+        let column = area.x + label.len() as u16 + 2 + field.cursor() as u16;
+        frame.set_cursor_position(Position::new(
+            column.min(area.right().saturating_sub(1)),
+            area.y,
+        ));
+    } else {
+        match &state.status {
+            Some(Status::Info(text)) => spans.push(Span::raw(text.as_str())),
+            Some(Status::Error(text)) => {
+                spans.push(Span::styled(text.as_str(), Style::new().fg(Color::Red)));
+            }
+            None => {}
+        }
+    }
+    frame.render_widget(Line::from(spans), area);
+}
+
+#[cfg(test)]
+mod tests {
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+
+    use super::*;
+    use crate::test_support::{GENERAL, GUILD, cache, message};
+
+    fn render(state: &UiState, cache: &Cache) -> (String, Viewport) {
+        render_sized(state, cache, 80, 12)
+    }
+
+    fn render_sized(state: &UiState, cache: &Cache, width: u16, height: u16) -> (String, Viewport) {
+        let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+        let mut viewport = Viewport::default();
+        terminal
+            .draw(|frame| viewport = draw(frame, state, cache))
+            .unwrap();
+        let buffer = terminal.backend().buffer();
+        let text = buffer
+            .content()
+            .chunks(usize::from(buffer.area.width))
+            .map(|row| row.iter().map(|cell| cell.symbol()).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n");
+        (text, viewport)
+    }
+
+    #[test]
+    fn draws_sidebar_messages_and_mode() {
+        let mut cache = cache();
+        cache
+            .messages_mut()
+            .insert_many([message(GENERAL, Some(GUILD), 1, "hi")]);
+        let mut state = UiState {
+            ready: true,
+            ..UiState::default()
+        };
+        state.expanded.insert(GUILD);
+        state.open(GENERAL);
+
+        let (screen, viewport) = render(&state, &cache);
+        for expected in [
+            "Direct messages",
+            "Friend •",
+            "▾ My Guild @2",
+            "#general",
+            "#random @2",
+            "My Guild #general",
+            "12:34 MeNick: hi",
+            "NORMAL",
+        ] {
+            assert!(
+                screen.contains(expected),
+                "{expected:?} missing in:\n{screen}"
+            );
+        }
+        assert_eq!(viewport.height, 5);
+        assert_eq!(viewport.max_scroll, 0);
+    }
+
+    #[test]
+    fn your_status_is_in_the_bottom_left_corner() {
+        let mut state = UiState {
+            presence: Some(cord_core::model::Status::Dnd),
+            ..UiState::default()
+        };
+        let (screen, _) = render(&state, &cache());
+        let last = screen.lines().last().unwrap();
+        assert!(last.starts_with(" ● Do Not Disturb"), "{last:?}");
+        state.presence = None;
+        let (screen, _) = render(&state, &cache());
+        assert!(!screen.contains("Do Not Disturb"));
+    }
+
+    #[test]
+    fn long_history_scrolls_from_the_bottom() {
+        let mut cache = cache();
+        cache.messages_mut().insert_many((0..20).map(|i| {
+            let mut m = message(GENERAL, Some(GUILD), 1, &format!("line {i}"));
+            m.id = cord_core::model::Snowflake(100 + i);
+            m
+        }));
+        let mut state = UiState::default();
+        state.open(GENERAL);
+
+        let (screen, viewport) = render(&state, &cache);
+        assert_eq!(viewport.max_scroll, 15);
+        assert!(screen.contains("line 19") && !screen.contains("line 13"));
+
+        state.scroll = 15;
+        let (screen, _) = render(&state, &cache);
+        assert!(screen.contains("line 0") && !screen.contains("line 19"));
+    }
+
+    #[test]
+    fn help_panel_lists_keys_and_commands() {
+        let state = UiState {
+            help_open: true,
+            ..UiState::default()
+        };
+        let (screen, _) = render_sized(&state, &cache(), 100, 40);
+        for expected in [
+            "help - Esc closes",
+            "Normal mode",
+            "Shift-Enter",
+            ":attach <path>",
+        ] {
+            assert!(
+                screen.contains(expected),
+                "missing {expected:?} in\n{screen}"
+            );
+        }
+    }
+
+    #[test]
+    fn completion_candidates_are_listed_above_the_command_line() {
+        use crate::complete;
+        let mut state = UiState {
+            mode: Mode::Command,
+            ..UiState::default()
+        };
+        complete::complete(&mut state.command, &mut state.completion);
+        let (screen, _) = render(&state, &cache());
+        for command in crate::commands::ALL {
+            assert!(
+                screen.contains(&command.usage()),
+                "missing {} in\n{screen}",
+                command.name
+            );
+        }
+    }
+}

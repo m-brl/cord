@@ -1,0 +1,272 @@
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use cord_behavior::{BehaviorChain, SendTarget};
+use cord_cache::MessageDb;
+use cord_cache::disk::RECENT_LIMIT;
+use cord_gateway::payload::{
+    GuildSubscription, GuildSubscriptionsBulk, PresenceUpdate, RequestLastMessages,
+};
+use cord_gateway::{GatewayError, GatewayHandle};
+use cord_http::{CreateMessage, GetMessages, HttpClient, Upload};
+use cord_model::{Message, Snowflake, Status};
+use cord_state::StateDb;
+use tokio::sync::broadcast;
+use tokio::task::JoinHandle;
+
+use crate::{CacheView, ClientEvent, CoreError};
+
+/// Member list range requested when subscribing to a channel.
+const MEMBER_LIST_RANGE: [u32; 2] = [0, 99];
+
+/// Discord's default page size, when [`GetMessages::limit`] is not set.
+const DEFAULT_PAGE_LIMIT: u8 = 50;
+
+/// The Discord client only lets the latest page replace the stored messages when it
+/// has more than this many messages (a smaller one tells too little about the rest).
+const MIN_REPLACING_PAGE: u8 = 5;
+
+/// A connected Discord client. Created by [`crate::ClientBuilder::connect`].
+#[derive(Debug)]
+pub struct Client {
+    pub(crate) http: HttpClient,
+    pub(crate) gateway: GatewayHandle,
+    pub(crate) gateway_task: JoinHandle<Result<(), GatewayError>>,
+    pub(crate) cache: CacheView,
+    pub(crate) disk: Arc<MessageDb>,
+    pub(crate) state: Arc<StateDb>,
+    pub(crate) behaviors: Arc<BehaviorChain>,
+    /// Weak so that subscribers see the stream close once the pump stops.
+    pub(crate) subscribers: broadcast::WeakSender<ClientEvent>,
+    pub(crate) pump: JoinHandle<()>,
+}
+
+impl Client {
+    /// The local state database (starred conversations).
+    pub fn state(&self) -> &Arc<StateDb> {
+        &self.state
+    }
+
+    /// Read access to the local state.
+    pub fn cache(&self) -> &CacheView {
+        &self.cache
+    }
+
+    /// A new subscription to events emitted from now on. Closed once the client stops.
+    pub fn events(&self) -> broadcast::Receiver<ClientEvent> {
+        match self.subscribers.upgrade() {
+            Some(sender) => sender.subscribe(),
+            None => broadcast::channel(1).1,
+        }
+    }
+
+    /// The REST client, for endpoints without a dedicated command.
+    ///
+    /// Raw access bypasses the behaviors: text sent or read through it is not transformed.
+    pub fn http(&self) -> &HttpClient {
+        &self.http
+    }
+
+    /// The gateway handle, for ops without a dedicated command (bypasses the behaviors).
+    pub fn gateway(&self) -> &GatewayHandle {
+        &self.gateway
+    }
+
+    /// Sends a text message through the behaviors (nothing is sent if one of them fails).
+    /// The gateway echo will update the cache again (harmlessly).
+    pub async fn send_message(
+        &self,
+        channel_id: Snowflake,
+        content: impl Into<String>,
+    ) -> Result<Message, CoreError> {
+        self.send_message_with_files(channel_id, content, Vec::new())
+            .await
+    }
+
+    /// Like [`Client::send_message`], with files. The behaviors only see the text: the
+    /// files are sent as they are, and a message without text skips them altogether.
+    pub async fn send_message_with_files(
+        &self,
+        channel_id: Snowflake,
+        content: impl Into<String>,
+        files: Vec<Upload>,
+    ) -> Result<Message, CoreError> {
+        let mut content = content.into();
+        if !content.is_empty() {
+            let target = self.send_target(channel_id);
+            self.behaviors.on_send(&target, &mut content).await?;
+        }
+        let body = CreateMessage::text(content);
+        let mut message = if files.is_empty() {
+            self.http.create_message(channel_id, &body).await?
+        } else {
+            self.http
+                .create_message_with_files(channel_id, &body, &files)
+                .await?
+        };
+        self.behaviors.on_message(&mut message).await;
+        self.cache
+            .write()
+            .messages_mut()
+            .insert_many([message.clone()]);
+        Ok(message)
+    }
+
+    /// Who a message sent to `channel_id` would reach, from the cache.
+    fn send_target(&self, channel_id: Snowflake) -> SendTarget {
+        let cache = self.cache.read();
+        let channel = cache.channels().get(channel_id);
+        let recipients = channel
+            .filter(|channel| channel.kind.is_private())
+            .map(|channel| channel.recipient_ids())
+            .unwrap_or_default();
+        SendTarget {
+            channel_id,
+            kind: channel.map(|channel| channel.kind),
+            author_id: cache.users().current_user_id(),
+            recipients,
+        }
+    }
+
+    /// What to call when the user opens a conversation, before fetching its history.
+    ///
+    /// Records the channel as recently opened, so that its recent messages are kept on
+    /// disk from now on, and returns the messages kept from earlier sessions (through
+    /// the behaviors, and added to the cache), newest first. They can be stale: the
+    /// next [`Client::fetch_messages`] of the latest page corrects them.
+    ///
+    /// The disk cache is best effort: a failure is logged and gives no messages.
+    pub async fn open_channel(&self, channel_id: Snowflake) -> Vec<Message> {
+        let guild_id = self.guild_of(channel_id);
+        let stored = self
+            .disk
+            .record_opened(channel_id, guild_id)
+            .and_then(|()| self.disk.latest(channel_id, RECENT_LIMIT));
+        let mut messages = stored.unwrap_or_else(|error| {
+            tracing::warn!(%error, %channel_id, "cannot read the message cache");
+            Vec::new()
+        });
+        for message in &mut messages {
+            self.behaviors.on_message(message).await;
+        }
+        self.cache
+            .write()
+            .messages_mut()
+            .insert_many(messages.iter().cloned());
+        messages
+    }
+
+    /// Fetches a page of history and adds it to the cache. Returns newest first, like the API.
+    ///
+    /// The latest page (no `before`, `after` or `around`) replaces the cached messages it
+    /// covers, on disk and in memory: those it lacks were deleted meanwhile.
+    pub async fn fetch_messages(
+        &self,
+        channel_id: Snowflake,
+        page: &GetMessages,
+    ) -> Result<Vec<Message>, CoreError> {
+        let mut messages = self.http.get_messages(channel_id, page).await?;
+        let latest = page.before.is_none()
+            && page.after.is_none()
+            && page.around.is_none()
+            && page.limit.unwrap_or(DEFAULT_PAGE_LIMIT) > MIN_REPLACING_PAGE;
+        // As received, before the behaviors transform them.
+        let guild_id = self.guild_of(channel_id);
+        if let Err(error) = self
+            .disk
+            .store_page(guild_id, channel_id, &messages, latest)
+        {
+            tracing::warn!(%error, %channel_id, "cannot write the message cache");
+        }
+        for message in &mut messages {
+            self.behaviors.on_message(message).await;
+        }
+        let mut cache = self.cache.write();
+        if latest {
+            cache
+                .messages_mut()
+                .replace_latest(channel_id, messages.clone());
+        } else {
+            cache.messages_mut().insert_many(messages.iter().cloned());
+        }
+        Ok(messages)
+    }
+
+    fn guild_of(&self, channel_id: Snowflake) -> Option<Snowflake> {
+        self.cache
+            .read()
+            .channels()
+            .get(channel_id)
+            .and_then(|channel| channel.guild_id)
+    }
+
+    /// Marks a channel as read up to `message_id`. The gateway confirms with MESSAGE_ACK.
+    pub async fn ack(&self, channel_id: Snowflake, message_id: Snowflake) -> Result<(), CoreError> {
+        Ok(self.http.ack_message(channel_id, message_id).await?)
+    }
+
+    /// Asks for typing, presence and thread events of a guild, plus the member list of
+    /// the given channels — what the web client does when a guild is opened.
+    pub async fn subscribe_guild(
+        &self,
+        guild_id: Snowflake,
+        channel_ids: &[Snowflake],
+    ) -> Result<(), CoreError> {
+        let subscription = GuildSubscription {
+            typing: Some(true),
+            activities: Some(true),
+            threads: Some(true),
+            channels: channel_ids
+                .iter()
+                .map(|id| (*id, vec![MEMBER_LIST_RANGE]))
+                .collect(),
+        };
+        let bulk = GuildSubscriptionsBulk {
+            subscriptions: BTreeMap::from([(guild_id, subscription)]),
+        };
+        Ok(self.gateway.subscribe_guilds(&bulk).await?)
+    }
+
+    /// Sets the status of the account the way the official client does: it is saved in
+    /// the user settings (so it persists and every client shows it), and the gateway is
+    /// told so this session's presence changes right away.
+    ///
+    /// `text` is shown behind the status: `None` leaves it as it is, an empty text
+    /// clears it.
+    pub async fn set_status(&self, status: Status, text: Option<&str>) -> Result<(), CoreError> {
+        self.http.set_status_now(status, text).await?;
+        let mut update = PresenceUpdate::new(status);
+        if let Some(text) = text.filter(|text| !text.is_empty()) {
+            update = update.with_custom_status(text);
+        }
+        Ok(self.gateway.update_presence(&update).await?)
+    }
+
+    /// Asks the gateway for the last message of each channel (fills `last_message_id`).
+    pub async fn request_last_messages(
+        &self,
+        guild_id: Snowflake,
+        channel_ids: Vec<Snowflake>,
+    ) -> Result<(), CoreError> {
+        let request = RequestLastMessages {
+            guild_id,
+            channel_ids,
+        };
+        Ok(self.gateway.request_last_messages(&request).await?)
+    }
+
+    /// Closes the gateway session and waits for background tasks.
+    ///
+    /// Returns the gateway's fatal error if it had already stopped on one.
+    pub async fn shutdown(self) -> Result<(), CoreError> {
+        self.gateway.shutdown().await;
+        let gateway = self
+            .gateway_task
+            .await
+            .map_err(|e| CoreError::Task(e.to_string()))?;
+        self.pump
+            .await
+            .map_err(|e| CoreError::Task(e.to_string()))?;
+        Ok(gateway?)
+    }
+}

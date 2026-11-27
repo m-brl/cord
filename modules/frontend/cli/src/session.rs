@@ -1,0 +1,55 @@
+//! Connection lifecycle around one command.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use cord_core::gateway::CloseAction;
+use cord_core::model::Event;
+use cord_core::state::StateDb;
+use cord_core::{ClientBuilder, ClientEvent};
+use tokio::sync::broadcast::{self, error::RecvError};
+
+use crate::commands::{self, Command};
+use crate::error::CliError;
+
+/// How long to wait for READY before giving up.
+const READY_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Connects, waits for READY (the cache is then filled), runs the command, shuts down.
+pub async fn run(command: Command, state: Arc<StateDb>) -> Result<(), CliError> {
+    let (client, mut events) = ClientBuilder::new().state_db(state).connect().await?;
+    let result = match wait_ready(&mut events).await {
+        Ok(()) => commands::execute(command, &client).await,
+        Err(error) => Err(error),
+    };
+    let shutdown = client.shutdown().await;
+    result?;
+    Ok(shutdown?)
+}
+
+async fn wait_ready(events: &mut broadcast::Receiver<ClientEvent>) -> Result<(), CliError> {
+    let wait = async {
+        loop {
+            match events.recv().await {
+                Ok(ClientEvent::Dispatch(event)) if matches!(*event, Event::Ready(_)) => {
+                    return Ok(());
+                }
+                Ok(ClientEvent::Disconnected {
+                    action: CloseAction::Fatal,
+                    code,
+                }) => {
+                    return Err(CliError::Session(format!(
+                        "session refused by Discord (close code {code:?}); check the token"
+                    )));
+                }
+                Ok(_) | Err(RecvError::Lagged(_)) => {}
+                Err(RecvError::Closed) => {
+                    return Err(CliError::Session("connection closed before READY".into()));
+                }
+            }
+        }
+    };
+    tokio::time::timeout(READY_TIMEOUT, wait)
+        .await
+        .map_err(|_| CliError::Session("timed out waiting for Discord".into()))?
+}

@@ -1,0 +1,128 @@
+//! The UI loop: waits for keys, client events or finished tasks, applies them, redraws.
+
+use std::io;
+use std::sync::Arc;
+
+use cord_core::{Client, ClientEvent};
+use crossterm::event::{Event as TermEvent, EventStream, KeyEventKind};
+use futures_util::StreamExt;
+use ratatui::DefaultTerminal;
+use tokio::sync::broadcast::{self, error::RecvError, error::TryRecvError};
+use tokio::task::JoinSet;
+
+use crate::action::{self, Effect};
+use crate::events::{self, Exit};
+use crate::state::UiState;
+use crate::tasks::{self, Outcome};
+use crate::{keymap, ui};
+
+#[derive(Debug)]
+pub struct App {
+    client: Arc<Client>,
+    events: broadcast::Receiver<ClientEvent>,
+    state: UiState,
+    tasks: JoinSet<Outcome>,
+}
+
+impl App {
+    pub fn new(client: Client, events: broadcast::Receiver<ClientEvent>) -> Self {
+        let mut state = UiState::default();
+        match client.state().starred() {
+            Ok(starred) => state.starred = starred,
+            Err(error) => tracing::warn!(%error, "cannot load the starred conversations"),
+        }
+        Self {
+            client: Arc::new(client),
+            events,
+            state,
+            tasks: JoinSet::new(),
+        }
+    }
+
+    /// Runs until the user quits or the session ends.
+    pub async fn run(&mut self, terminal: &mut DefaultTerminal) -> Exit {
+        let mut keys = EventStream::new();
+        loop {
+            if let Err(error) = self.draw(terminal) {
+                return Exit::failure(format!("cannot draw: {error}"));
+            }
+            let exit = tokio::select! {
+                key = keys.next() => self.on_terminal(key),
+                event = self.events.recv() => self.on_client_events(event),
+                Some(done) = self.tasks.join_next(), if !self.tasks.is_empty() => {
+                    match done {
+                        Ok(outcome) => {
+                            tasks::apply(outcome, &mut self.state, &self.client.cache().read());
+                        }
+                        Err(error) => tracing::error!(%error, "task failed"),
+                    }
+                    None
+                }
+            };
+            if let Some(exit) = exit {
+                return exit;
+            }
+        }
+    }
+
+    /// Stops pending tasks, then closes the session.
+    pub async fn shutdown(mut self) -> Result<(), String> {
+        self.tasks.shutdown().await;
+        let client =
+            Arc::try_unwrap(self.client).map_err(|_| "the client is still in use".to_owned())?;
+        client.shutdown().await.map_err(|error| error.to_string())
+    }
+
+    fn draw(&mut self, terminal: &mut DefaultTerminal) -> io::Result<()> {
+        let cache = self.client.cache().read();
+        let mut viewport = self.state.viewport;
+        terminal.draw(|frame| viewport = ui::draw(frame, &self.state, &cache))?;
+        self.state.viewport = viewport;
+        Ok(())
+    }
+
+    fn on_terminal(&mut self, event: Option<io::Result<TermEvent>>) -> Option<Exit> {
+        let key = match event {
+            None => return Some(Exit::success()),
+            Some(Err(error)) => return Some(Exit::failure(format!("cannot read keys: {error}"))),
+            Some(Ok(TermEvent::Key(key))) if key.kind != KeyEventKind::Release => key,
+            // Resizes and the rest only need a redraw.
+            Some(Ok(_)) => return None,
+        };
+        let effect = {
+            let cache = self.client.cache().read();
+            match keymap::map(&self.state, key) {
+                Some(action) => action::apply(action, &mut self.state, &cache),
+                None => {
+                    self.state.pending_g = false;
+                    None
+                }
+            }
+        };
+        match effect {
+            Some(Effect::Quit) => Some(Exit::success()),
+            Some(effect) => {
+                self.tasks.spawn(tasks::run(self.client.clone(), effect));
+                None
+            }
+            None => None,
+        }
+    }
+
+    /// Handles `first`, then whatever else is already queued, before the next redraw.
+    fn on_client_events(&mut self, first: Result<ClientEvent, RecvError>) -> Option<Exit> {
+        let cache = self.client.cache().read();
+        let mut event = first;
+        loop {
+            if let Some(exit) = events::handle(event, &mut self.state, &cache) {
+                return Some(exit);
+            }
+            event = match self.events.try_recv() {
+                Ok(next) => Ok(next),
+                Err(TryRecvError::Empty) => return None,
+                Err(TryRecvError::Lagged(missed)) => Err(RecvError::Lagged(missed)),
+                Err(TryRecvError::Closed) => Err(RecvError::Closed),
+            };
+        }
+    }
+}

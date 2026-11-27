@@ -1,0 +1,16 @@
+[package]
+name = "cord-cache"
+description = "Discord state rebuilt from gateway events, in memory, with recent messages on disk"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+cord-model.workspace = true
+rusqlite.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+
+[lints]
+workspace = true

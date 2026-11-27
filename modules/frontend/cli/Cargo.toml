@@ -1,0 +1,22 @@
+[package]
+name = "cord-cli"
+description = "Command-line frontend on top of cord-core: one command per invocation"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+
+[[bin]]
+name = "cord-cli"
+path = "src/main.rs"
+
+[dependencies]
+cord-core.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[lints]
+workspace = true

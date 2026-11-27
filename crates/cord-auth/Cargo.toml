@@ -1,0 +1,19 @@
+[package]
+name = "cord-auth"
+description = "Where the Discord token comes from"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+async-trait.workspace = true
+secrecy.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["fs", "io-util"] }
+
+[dev-dependencies]
+tokio.workspace = true
+
+[lints]
+workspace = true

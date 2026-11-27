@@ -1,0 +1,28 @@
+[package]
+name = "cord-tui"
+description = "Full-screen terminal frontend (TUI) on top of cord-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+
+[[bin]]
+name = "cord-tui"
+path = "src/main.rs"
+
+[dependencies]
+cord-core.workspace = true
+cord-gpg.workspace = true
+crossterm.workspace = true
+futures-util.workspace = true
+ratatui.workspace = true
+tokio = { workspace = true, features = ["fs"] }
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true
+
+[lints]
+workspace = true

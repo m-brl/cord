@@ -1,0 +1,207 @@
+//! Keys to actions, vim style. Pure.
+
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+use crate::action::Action;
+use crate::state::{Mode, UiState};
+
+pub fn map(state: &UiState, key: KeyEvent) -> Option<Action> {
+    let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+    if ctrl && key.code == KeyCode::Char('c') {
+        return Some(Action::Quit);
+    }
+    if state.help_open {
+        return help_open(key.code);
+    }
+    match state.mode {
+        Mode::Normal => normal(state, key.code, ctrl),
+        Mode::Insert | Mode::Command | Mode::Search => editing(state.mode, key),
+    }
+}
+
+fn help_open(code: KeyCode) -> Option<Action> {
+    match code {
+        KeyCode::Esc | KeyCode::Enter | KeyCode::Char('q' | '?') => Some(Action::CloseHelp),
+        KeyCode::Char('j') | KeyCode::Down => Some(Action::Down),
+        KeyCode::Char('k') | KeyCode::Up => Some(Action::Up),
+        _ => None,
+    }
+}
+
+fn normal(state: &UiState, code: KeyCode, ctrl: bool) -> Option<Action> {
+    let action = match code {
+        KeyCode::Char('d') if ctrl => Action::HalfPageDown,
+        KeyCode::Char('u') if ctrl => Action::HalfPageUp,
+        _ if ctrl => return None,
+        KeyCode::Char('j') | KeyCode::Down => Action::Down,
+        KeyCode::Char('k') | KeyCode::Up => Action::Up,
+        KeyCode::Char('g') if state.pending_g => Action::Top,
+        KeyCode::Char('g') => Action::PendingG,
+        KeyCode::Char('G') => Action::Bottom,
+        KeyCode::Home => Action::Top,
+        KeyCode::End => Action::Bottom,
+        KeyCode::PageDown => Action::HalfPageDown,
+        KeyCode::PageUp => Action::HalfPageUp,
+        KeyCode::Char('h') | KeyCode::Left => Action::FocusSidebar,
+        KeyCode::Char('l') | KeyCode::Right | KeyCode::Enter => Action::Activate,
+        KeyCode::Tab | KeyCode::BackTab => Action::ToggleFocus,
+        KeyCode::Char('i' | 'a') => Action::Insert,
+        KeyCode::Char(':') => Action::Command,
+        KeyCode::Char('/') => Action::Search,
+        KeyCode::Char('?') => Action::ShowHelp,
+        _ => return None,
+    };
+    Some(action)
+}
+
+fn editing(mode: Mode, key: KeyEvent) -> Option<Action> {
+    let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+    let line_break = key
+        .modifiers
+        .intersects(KeyModifiers::SHIFT | KeyModifiers::ALT);
+    let action = match key.code {
+        KeyCode::Esc => Action::Cancel,
+        // Alt+Enter and Ctrl+J for terminals that cannot tell Shift+Enter apart.
+        KeyCode::Enter if line_break && mode == Mode::Insert => Action::Newline,
+        KeyCode::Char('j') if ctrl && mode == Mode::Insert => Action::Newline,
+        KeyCode::Enter => Action::Submit,
+        KeyCode::Delete if ctrl => Action::DeleteWord,
+        KeyCode::Tab if mode == Mode::Command => Action::Complete,
+        KeyCode::Tab | KeyCode::Down if mode == Mode::Search => Action::Down,
+        KeyCode::BackTab | KeyCode::Up if mode == Mode::Search => Action::Up,
+        KeyCode::Backspace => Action::Backspace,
+        KeyCode::Left => Action::CursorLeft,
+        KeyCode::Right => Action::CursorRight,
+        KeyCode::Home => Action::CursorHome,
+        KeyCode::End => Action::CursorEnd,
+        KeyCode::Char(c) if !ctrl => Action::Type(c),
+        _ => return None,
+    };
+    Some(action)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn key(code: KeyCode) -> KeyEvent {
+        KeyEvent::new(code, KeyModifiers::NONE)
+    }
+
+    fn ctrl(c: char) -> KeyEvent {
+        KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL)
+    }
+
+    #[test]
+    fn normal_mode_navigates() {
+        let state = UiState::default();
+        let map = |k| map(&state, k);
+        assert_eq!(map(key(KeyCode::Char('j'))), Some(Action::Down));
+        assert_eq!(map(key(KeyCode::Char('k'))), Some(Action::Up));
+        assert_eq!(map(key(KeyCode::Char('G'))), Some(Action::Bottom));
+        assert_eq!(map(key(KeyCode::Char('l'))), Some(Action::Activate));
+        assert_eq!(map(key(KeyCode::Char('h'))), Some(Action::FocusSidebar));
+        assert_eq!(map(key(KeyCode::Tab)), Some(Action::ToggleFocus));
+        assert_eq!(map(key(KeyCode::Char('i'))), Some(Action::Insert));
+        assert_eq!(map(key(KeyCode::Char(':'))), Some(Action::Command));
+        assert_eq!(map(key(KeyCode::Char('/'))), Some(Action::Search));
+        assert_eq!(map(ctrl('d')), Some(Action::HalfPageDown));
+        assert_eq!(map(ctrl('u')), Some(Action::HalfPageUp));
+        assert_eq!(map(ctrl('x')), None);
+        assert_eq!(map(key(KeyCode::Char('z'))), None);
+    }
+
+    #[test]
+    fn gg_goes_to_the_top_in_two_keys() {
+        let mut state = UiState::default();
+        assert_eq!(map(&state, key(KeyCode::Char('g'))), Some(Action::PendingG));
+        state.pending_g = true;
+        assert_eq!(map(&state, key(KeyCode::Char('g'))), Some(Action::Top));
+    }
+
+    #[test]
+    fn editing_modes_type_text() {
+        for mode in [Mode::Insert, Mode::Command, Mode::Search] {
+            let state = UiState {
+                mode,
+                ..UiState::default()
+            };
+            assert_eq!(
+                map(&state, key(KeyCode::Char('j'))),
+                Some(Action::Type('j'))
+            );
+            assert_eq!(map(&state, key(KeyCode::Enter)), Some(Action::Submit));
+            assert_eq!(map(&state, key(KeyCode::Esc)), Some(Action::Cancel));
+            assert_eq!(
+                map(&state, key(KeyCode::Backspace)),
+                Some(Action::Backspace)
+            );
+            assert_eq!(map(&state, key(KeyCode::Home)), Some(Action::CursorHome));
+            assert_eq!(map(&state, key(KeyCode::End)), Some(Action::CursorEnd));
+            assert_eq!(map(&state, ctrl('w')), None);
+            let ctrl_delete = KeyEvent::new(KeyCode::Delete, KeyModifiers::CONTROL);
+            assert_eq!(map(&state, ctrl_delete), Some(Action::DeleteWord));
+        }
+    }
+
+    #[test]
+    fn shift_enter_breaks_the_line_in_insert_mode_only() {
+        let shift_enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::SHIFT);
+        let alt_enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::ALT);
+        let insert = UiState {
+            mode: Mode::Insert,
+            ..UiState::default()
+        };
+        assert_eq!(map(&insert, shift_enter), Some(Action::Newline));
+        assert_eq!(map(&insert, alt_enter), Some(Action::Newline));
+        assert_eq!(map(&insert, ctrl('j')), Some(Action::Newline));
+        assert_eq!(map(&insert, key(KeyCode::Enter)), Some(Action::Submit));
+
+        let command = UiState {
+            mode: Mode::Command,
+            ..UiState::default()
+        };
+        assert_eq!(map(&command, shift_enter), Some(Action::Submit));
+    }
+
+    #[test]
+    fn tab_completes_only_commands() {
+        let tab = key(KeyCode::Tab);
+        let command = UiState {
+            mode: Mode::Command,
+            ..UiState::default()
+        };
+        assert_eq!(map(&command, tab), Some(Action::Complete));
+        let insert = UiState {
+            mode: Mode::Insert,
+            ..UiState::default()
+        };
+        assert_eq!(map(&insert, tab), None);
+    }
+
+    #[test]
+    fn help_opens_with_a_question_mark_and_takes_over_the_keys() {
+        let mut state = UiState::default();
+        assert_eq!(map(&state, key(KeyCode::Char('?'))), Some(Action::ShowHelp));
+        state.help_open = true;
+        assert_eq!(map(&state, key(KeyCode::Esc)), Some(Action::CloseHelp));
+        assert_eq!(
+            map(&state, key(KeyCode::Char('q'))),
+            Some(Action::CloseHelp)
+        );
+        assert_eq!(map(&state, key(KeyCode::Char('j'))), Some(Action::Down));
+        assert_eq!(map(&state, key(KeyCode::Char('i'))), None);
+        assert_eq!(map(&state, ctrl('c')), Some(Action::Quit));
+    }
+
+    #[test]
+    fn ctrl_c_quits_everywhere() {
+        for mode in [Mode::Normal, Mode::Insert, Mode::Command, Mode::Search] {
+            let state = UiState {
+                mode,
+                ..UiState::default()
+            };
+            assert_eq!(map(&state, ctrl('c')), Some(Action::Quit));
+        }
+    }
+}

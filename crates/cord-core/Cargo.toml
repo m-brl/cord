@@ -1,0 +1,31 @@
+[package]
+name = "cord-core"
+description = "Discord client core: wires auth, identity, gateway, REST and cache together"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+cord-auth.workspace = true
+cord-behavior.workspace = true
+cord-cache.workspace = true
+cord-gateway.workspace = true
+cord-http.workspace = true
+cord-identity.workspace = true
+cord-model.workspace = true
+cord-remote-auth.workspace = true
+cord-state.workspace = true
+reqwest.workspace = true
+secrecy.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+async-trait.workspace = true
+serde_json.workspace = true
+tokio = { workspace = true, features = ["test-util"] }
+
+[lints]
+workspace = true
