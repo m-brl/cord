@@ -3,7 +3,8 @@
 use std::path::PathBuf;
 
 use cord_core::cache::Cache;
-use cord_core::model::Status as Availability;
+use cord_core::model::{ChannelType, Snowflake, Status as Availability};
+use cord_gpg::Fingerprint;
 
 use crate::action::Effect;
 use crate::sidebar::{self, Entry};
@@ -18,6 +19,9 @@ pub enum Kind {
     Status,
     Custom,
     Star,
+    Gpg,
+    Sign,
+    Encrypt,
 }
 
 #[derive(Debug)]
@@ -85,6 +89,27 @@ pub const ALL: &[Command] = &[
         summary: "pin the selected server or DM at the top of the sidebar, or unpin it",
     },
     Command {
+        kind: Kind::Gpg,
+        name: "gpg",
+        aliases: &[],
+        args: "link [me] <fingerprint>",
+        summary: "link the key to the selected DM's user (or to yourself with `me`)",
+    },
+    Command {
+        kind: Kind::Sign,
+        name: "sign",
+        aliases: &[],
+        args: "",
+        summary: "sign the next message with your key (again to undo)",
+    },
+    Command {
+        kind: Kind::Encrypt,
+        name: "encrypt",
+        aliases: &["enc"],
+        args: "",
+        summary: "encrypt the next message for this DM's user and you (again to undo)",
+    },
+    Command {
         kind: Kind::Quit,
         name: "quit",
         aliases: &["q", "q!", "qa"],
@@ -124,6 +149,9 @@ pub fn run(line: &str, state: &mut UiState, cache: &Cache) -> Option<Effect> {
         Kind::Status => return status(state, argument),
         Kind::Custom => return custom(state, argument),
         Kind::Star => return star(state, argument, cache),
+        Kind::Gpg => return gpg(state, argument, cache),
+        Kind::Sign => protect(state, argument, Protect::Sign),
+        Kind::Encrypt => protect(state, argument, Protect::Encrypt),
     }
     None
 }
@@ -245,6 +273,95 @@ fn star(state: &mut UiState, argument: &str, cache: &Cache) -> Option<Effect> {
     Some(Effect::SetStar { id, starred })
 }
 
+enum Protect {
+    Sign,
+    Encrypt,
+}
+
+/// `:sign` and `:encrypt` switch the protection of the next message on or off. The keys
+/// are only looked up when the message is sent, and a problem then gives the text back.
+fn protect(state: &mut UiState, argument: &str, what: Protect) {
+    if !argument.is_empty() {
+        state.error("usage: :sign or :encrypt, without argument");
+        return;
+    }
+    let (flag, verb) = match what {
+        Protect::Sign => (&mut state.protection.sign, "signed"),
+        Protect::Encrypt => (&mut state.protection.encrypt, "encrypted"),
+    };
+    *flag = !*flag;
+    let message = if *flag {
+        format!("the next message will be {verb}")
+    } else {
+        format!("the next message will no longer be {verb}")
+    };
+    state.info(message);
+}
+
+/// `:gpg link [me] <fingerprint>` links a key of the local keyring to the user of the DM
+/// under the sidebar cursor, or to yourself with `me` (so that sent messages stay readable).
+fn gpg(state: &mut UiState, argument: &str, cache: &Cache) -> Option<Effect> {
+    const USAGE: &str = "usage: :gpg link [me] <fingerprint>";
+    let (subcommand, rest) = split(argument);
+    if subcommand != "link" {
+        state.error(USAGE);
+        return None;
+    }
+    let (first, after) = split(rest);
+    let (myself, raw) = if first.eq_ignore_ascii_case("me") {
+        (true, after)
+    } else {
+        (false, rest)
+    };
+    if raw.is_empty() {
+        state.error(USAGE);
+        return None;
+    }
+    let target = if myself {
+        cache
+            .users()
+            .current_user()
+            .map(|me| (me.id, "yourself".to_owned()))
+            .ok_or_else(|| "not connected yet".to_owned())
+    } else {
+        selected_dm_user(state, cache)
+    };
+    let (user_id, name) = match target {
+        Ok(target) => target,
+        Err(message) => {
+            state.error(message);
+            return None;
+        }
+    };
+    // The spaced form `gpg --fingerprint` prints is accepted.
+    match raw.parse::<Fingerprint>() {
+        Ok(fingerprint) => Some(Effect::GpgLink {
+            user_id,
+            name,
+            fingerprint,
+        }),
+        Err(error) => {
+            state.error(error.to_string());
+            None
+        }
+    }
+}
+
+/// The user and display name of the 1:1 DM under the sidebar cursor; the error says what
+/// the cursor is on instead.
+fn selected_dm_user(state: &UiState, cache: &Cache) -> Result<(Snowflake, String), String> {
+    let entries = sidebar::entries(cache, &state.expanded, &state.starred);
+    let index = sidebar::clamp(&entries, state.cursor).ok_or("nothing selected")?;
+    let Entry::Dm { id, name, .. } = &entries[index] else {
+        return Err("not a user: move onto a DM, or use `me`".to_owned());
+    };
+    let channel = cache.channels().get(*id).ok_or("unknown conversation")?;
+    match (channel.kind, channel.recipient_ids().as_slice()) {
+        (ChannelType::Dm, [user]) => Ok((*user, name.clone())),
+        _ => Err("not a user: group DMs cannot be linked to a key".to_owned()),
+    }
+}
+
 /// `:help` opens the help, `:help <command>` shows one usage.
 fn help(state: &mut UiState, argument: &str) {
     if argument.is_empty() {
@@ -354,6 +471,93 @@ mod tests {
         assert!(matches!(state.status, Some(crate::state::Status::Error(_))));
     }
 
+    const FPR: &str = "5F2A00001111222233334444555566667777ABCD";
+
+    fn on_dm(state: &mut UiState, cache: &Cache) {
+        use crate::test_support::DM;
+        let entries = sidebar::entries(cache, &state.expanded, &state.starred);
+        state.cursor = entries
+            .iter()
+            .position(|e| matches!(e, Entry::Dm { id, .. } if *id == DM))
+            .unwrap();
+    }
+
+    #[test]
+    fn gpg_link_targets_the_user_of_the_selected_dm() {
+        use crate::test_support::cache;
+        let cache = cache();
+        let mut state = UiState::default();
+        on_dm(&mut state, &cache);
+
+        // The spaced, lowercase form is normalized.
+        let spaced = "0x 5f2a 0000 1111 2222 3333  4444 5555 6666 7777 abcd";
+        let effect = run(&format!("gpg link {spaced}"), &mut state, &cache);
+        assert_eq!(
+            effect,
+            Some(Effect::GpgLink {
+                user_id: Snowflake(2),
+                name: "Friend".to_owned(),
+                fingerprint: FPR.parse().unwrap(),
+            })
+        );
+    }
+
+    #[test]
+    fn gpg_link_me_targets_the_current_user() {
+        use crate::test_support::{ME, cache};
+        let cache = cache();
+        let mut state = UiState::default();
+        let effect = run(&format!("gpg link me {FPR}"), &mut state, &cache);
+        assert!(matches!(effect, Some(Effect::GpgLink { user_id, .. }) if user_id == ME));
+        assert_eq!(
+            run(&format!("gpg link me {FPR}"), &mut state, &Cache::default()),
+            None
+        );
+        assert!(
+            matches!(&state.status, Some(crate::state::Status::Error(t)) if t.contains("not connected"))
+        );
+    }
+
+    #[test]
+    fn gpg_link_refuses_what_is_not_a_user() {
+        use crate::test_support::{GUILD, cache};
+        let cache = cache();
+        let mut state = UiState::default();
+        // On a server.
+        state.expanded.insert(GUILD);
+        let entries = sidebar::entries(&cache, &state.expanded, &state.starred);
+        state.cursor = entries
+            .iter()
+            .position(|e| matches!(e, Entry::Guild { id, .. } if *id == GUILD))
+            .unwrap();
+        assert_eq!(run(&format!("gpg link {FPR}"), &mut state, &cache), None);
+        assert!(
+            matches!(&state.status, Some(crate::state::Status::Error(t)) if t.contains("not a user"))
+        );
+    }
+
+    #[test]
+    fn gpg_link_refuses_a_bad_fingerprint_and_bad_usage() {
+        use crate::test_support::cache;
+        let cache = cache();
+        let mut state = UiState::default();
+        on_dm(&mut state, &cache);
+        for line in [
+            "gpg",
+            "gpg unlink",
+            "gpg link",
+            "gpg link me",
+            "gpg link DEADBEEF",
+        ] {
+            assert_eq!(run(line, &mut state, &cache), None, "{line}");
+            assert!(
+                matches!(state.status, Some(crate::state::Status::Error(_))),
+                "{line}"
+            );
+            state.status = None;
+        }
+    }
+
     #[test]
     fn finds_commands_by_name_or_alias() {
         assert_eq!(find("quit").map(|c| c.kind), Some(Kind::Quit));
@@ -461,6 +665,24 @@ mod tests {
         run("help", &mut state, &Cache::default());
         assert!(state.help_open);
         run("help nope", &mut state, &Cache::default());
+        assert!(matches!(state.status, Some(crate::state::Status::Error(_))));
+    }
+
+    #[test]
+    fn sign_and_encrypt_switch_the_next_message_on_and_off() {
+        use crate::test_support::cache;
+        let cache = cache();
+        let mut state = UiState::default();
+        assert_eq!(run("sign", &mut state, &cache), None);
+        assert!(state.protection.sign && !state.protection.encrypt);
+        assert_eq!(run("enc", &mut state, &cache), None);
+        assert!(state.protection.sign && state.protection.encrypt);
+        run("sign", &mut state, &cache);
+        run("encrypt", &mut state, &cache);
+        assert!(state.protection.is_none());
+
+        run("sign now", &mut state, &cache);
+        assert!(state.protection.is_none(), "no argument is taken");
         assert!(matches!(state.status, Some(crate::state::Status::Error(_))));
     }
 }

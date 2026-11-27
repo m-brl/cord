@@ -2,8 +2,11 @@
 
 use cord_core::cache::Cache;
 use cord_core::model::{Channel, Message, Snowflake, Status};
+use cord_gpg::{Armor, Authorship, armor};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
+
+use crate::state::Reveal;
 
 /// Width of the `HH:MM ` prefix, used to indent continuation lines.
 const TIME_WIDTH: usize = 6;
@@ -46,22 +49,101 @@ pub fn status_color(status: Status) -> Color {
     }
 }
 
+/// What a PGP message shows: never its armor. The text only once it was opened, with a
+/// badge for its signature; or, if that is not good, a warning in place of the text.
+///
+/// Returns the badge/placeholder spans put before the text, and the lines of the text
+/// (empty for a warning, whose words are in the spans).
+fn pgp_body(
+    kind: Armor,
+    reveal: Option<&Reveal>,
+    author: &str,
+) -> (Vec<Span<'static>>, Vec<String>) {
+    let dim = Style::new().fg(Color::DarkGray);
+    let good = Style::new().fg(Color::Green).add_modifier(Modifier::BOLD);
+    let warn = Style::new().fg(Color::Yellow).add_modifier(Modifier::BOLD);
+    let bad = Style::new().fg(Color::Red).add_modifier(Modifier::BOLD);
+    let badge = |style, text: String| vec![Span::styled(text, style), Span::raw(" ")];
+    match reveal {
+        None => {
+            let what = match kind {
+                Armor::Encrypted => "🔒 encrypted message — select it (s), then Enter to read",
+                Armor::Signed => "✍ signed message — select it (s), then Enter to verify",
+            };
+            (vec![Span::styled(what, dim)], Vec::new())
+        }
+        Some(Reveal::Pending) => (vec![Span::styled("… opening", dim)], Vec::new()),
+        Some(Reveal::Failed(why)) => (
+            vec![Span::styled(format!("✘ cannot open: {why}"), bad)],
+            Vec::new(),
+        ),
+        Some(Reveal::BadSignature(why)) => (
+            vec![Span::styled(
+                format!("✘ BAD SIGNATURE — message not shown ({why})"),
+                bad,
+            )],
+            Vec::new(),
+        ),
+        Some(Reveal::Shown(revealed)) => {
+            let spans = match &revealed.authorship {
+                Authorship::Verified { signer } => badge(good, format!("✔ signed by {signer}")),
+                Authorship::NotLinked {
+                    signer,
+                    fingerprint,
+                } => {
+                    let fingerprint = fingerprint.to_string();
+                    let short = &fingerprint[fingerprint.len().saturating_sub(16)..];
+                    badge(
+                        warn,
+                        format!("⚠ signed by {signer} ({short}), a key not linked to {author}"),
+                    )
+                }
+                Authorship::UnknownKey { key_id } => badge(
+                    warn,
+                    format!("? signed with key {key_id}, which is not in your keyring"),
+                ),
+                Authorship::Unsigned => vec![Span::styled("(not signed) ", dim)],
+            };
+            let text = revealed
+                .text
+                .trim_end()
+                .lines()
+                .map(str::to_owned)
+                .collect();
+            (spans, text)
+        }
+    }
+}
+
 /// `HH:MM Author: content [file: a.png] (edited)`; each extra line of the content
-/// is a [`Line`] of its own, indented under the time.
-pub fn message_lines(cache: &Cache, message: &Message) -> Vec<Line<'static>> {
+/// is a [`Line`] of its own, indented under the time. A PGP message shows as what
+/// `reveal` says about it, see [`pgp_body`].
+pub fn message_lines(
+    cache: &Cache,
+    message: &Message,
+    reveal: Option<&Reveal>,
+) -> Vec<Line<'static>> {
     let author = author_name(cache, message);
     let color = AUTHOR_COLORS[(message.author.id.0 % AUTHOR_COLORS.len() as u64) as usize];
     let dim = Style::new().fg(Color::DarkGray);
 
-    let mut content = message.content.lines();
+    let (lead, text): (Vec<Span<'static>>, Vec<String>) = match armor(&message.content) {
+        Some(kind) => pgp_body(kind, reveal, &author),
+        None => (
+            Vec::new(),
+            message.content.lines().map(str::to_owned).collect(),
+        ),
+    };
+    let mut text = text.into_iter();
     let mut first = vec![
         Span::styled(format!("{} ", time(&message.timestamp)), dim),
         Span::styled(author, Style::new().fg(color).add_modifier(Modifier::BOLD)),
         Span::raw(": "),
-        Span::raw(content.next().unwrap_or_default().to_owned()),
     ];
+    first.extend(lead);
+    first.push(Span::raw(text.next().unwrap_or_default()));
     let mut lines: Vec<Vec<Span<'static>>> = Vec::new();
-    for rest in content {
+    for rest in text {
         lines.push(vec![Span::raw(format!("{:TIME_WIDTH$}{rest}", ""))]);
     }
     let last = lines.last_mut().unwrap_or(&mut first);
@@ -82,7 +164,11 @@ pub fn message_lines(cache: &Cache, message: &Message) -> Vec<Line<'static>> {
 
 /// `Author: content` on one line, for notifications.
 pub fn message_preview(cache: &Cache, message: &Message) -> String {
-    let content = message.content.lines().next().unwrap_or_default();
+    let content = match armor(&message.content) {
+        Some(Armor::Encrypted) => "🔒 encrypted message",
+        Some(Armor::Signed) => "✍ signed message",
+        None => message.content.lines().next().unwrap_or_default(),
+    };
     format!("{}: {content}", author_name(cache, message))
 }
 
@@ -149,7 +235,7 @@ mod tests {
     #[test]
     fn formats_messages_with_display_names() {
         let cache = cache();
-        let lines = message_lines(&cache, &message(GENERAL, Some(GUILD), 1, "hi"));
+        let lines = message_lines(&cache, &message(GENERAL, Some(GUILD), 1, "hi"), None);
         assert_eq!(
             lines.iter().map(text).collect::<Vec<_>>(),
             ["12:34 MeNick: hi"]
@@ -161,7 +247,7 @@ mod tests {
         let cache = cache();
         let mut msg = message(DM, None, 2, "one\ntwo");
         msg.edited_timestamp = Some("2026-01-01T12:35:00+00:00".to_owned());
-        let lines = message_lines(&cache, &msg);
+        let lines = message_lines(&cache, &msg, None);
         assert_eq!(
             lines.iter().map(text).collect::<Vec<_>>(),
             ["12:34 Friend: one", "      two (edited)"]
@@ -178,5 +264,72 @@ mod tests {
             message_preview(&cache, &message(DM, None, 2, "a\nb")),
             "Friend: a"
         );
+    }
+
+    const ARMOR: &str = "-----BEGIN PGP MESSAGE-----\n\nhQEMA...";
+
+    fn shown(authorship: cord_gpg::Authorship) -> Reveal {
+        Reveal::Shown(cord_gpg::Revealed {
+            text: "line one\nline two".to_owned(),
+            authorship,
+        })
+    }
+
+    fn rendered(reveal: Option<&Reveal>) -> Vec<String> {
+        let msg = message(DM, None, 2, ARMOR);
+        message_lines(&cache(), &msg, reveal)
+            .iter()
+            .map(text)
+            .collect()
+    }
+
+    #[test]
+    fn a_pgp_message_is_not_shown_until_opened() {
+        let lines = rendered(None);
+        assert_eq!(lines.len(), 1);
+        assert!(lines[0].contains("encrypted message"), "{lines:?}");
+        assert!(!lines[0].contains("BEGIN PGP"), "{lines:?}");
+        assert!(rendered(Some(&Reveal::Pending))[0].contains("opening"));
+        assert!(
+            message_preview(&cache(), &message(DM, None, 2, ARMOR)).contains("🔒"),
+            "no armor in previews either"
+        );
+    }
+
+    #[test]
+    fn a_verified_message_shows_the_text_and_who_signed() {
+        let lines = rendered(Some(&shown(cord_gpg::Authorship::Verified {
+            signer: "Friend <f@example.com>".to_owned(),
+        })));
+        assert_eq!(
+            lines,
+            [
+                "12:34 Friend: ✔ signed by Friend <f@example.com> line one",
+                "      line two"
+            ]
+        );
+    }
+
+    #[test]
+    fn a_signature_by_an_unlinked_key_is_flagged() {
+        let fingerprint = "C9CACF35EC318DA248F0E616E8FDA67D1BDD55F8".parse().unwrap();
+        let lines = rendered(Some(&shown(cord_gpg::Authorship::NotLinked {
+            signer: "Mallory".to_owned(),
+            fingerprint,
+        })));
+        assert!(
+            lines[0].contains("⚠ signed by Mallory (E8FDA67D1BDD55F8)"),
+            "{lines:?}"
+        );
+        assert!(lines[0].contains("not linked to Friend"), "{lines:?}");
+        assert!(lines[0].ends_with("line one"));
+    }
+
+    #[test]
+    fn a_bad_signature_replaces_the_text() {
+        let lines = rendered(Some(&Reveal::BadSignature("altered".to_owned())));
+        assert_eq!(lines.len(), 1);
+        assert!(lines[0].contains("BAD SIGNATURE"), "{lines:?}");
+        assert!(!lines[0].contains("line one"));
     }
 }

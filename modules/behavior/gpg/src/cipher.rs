@@ -7,17 +7,28 @@ use async_trait::async_trait;
 use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
 
-use crate::{Fingerprint, GpgError};
+use crate::signature::parse_status;
+use crate::{Fingerprint, GpgError, Opened, Signature};
 
 /// The OpenPGP operations the module needs. [`GpgCli`] is the real one; tests use fakes.
 #[async_trait]
 pub trait Cipher: Send + Sync + Debug {
-    /// Encrypts `plaintext` for every recipient, as ASCII armor.
+    /// Encrypts `plaintext` for every recipient, as ASCII armor; also signed with the
+    /// key of `signer` when there is one.
     async fn encrypt(
         &self,
         plaintext: &str,
         recipients: &[Fingerprint],
+        signer: Option<&Fingerprint>,
     ) -> Result<String, GpgError>;
+
+    /// Signs `plaintext` with the key of `signer`, leaving it readable (a cleartext
+    /// signature, armored).
+    async fn sign(&self, plaintext: &str, signer: &Fingerprint) -> Result<String, GpgError>;
+
+    /// Opens an armored message, encrypted and/or signed, and says what is known of its
+    /// signature. A signature that is bad, expired or revoked is an error.
+    async fn open(&self, armored: &str) -> Result<Opened, GpgError>;
 
     /// Decrypts an ASCII-armored message with a secret key of the keyring.
     async fn decrypt(&self, armored: &str) -> Result<String, GpgError>;
@@ -63,6 +74,15 @@ impl GpgCli {
 
     /// Runs gpg with `args`, feeding `input` on stdin; returns stdout on success.
     async fn run(&self, args: &[&str], input: &[u8]) -> Result<Vec<u8>, GpgError> {
+        let output = self.exec(args, input).await?;
+        if !output.status.success() {
+            return Err(failure(&output));
+        }
+        Ok(output.stdout)
+    }
+
+    /// Runs gpg with `args`, feeding `input` on stdin; whatever the exit status.
+    async fn exec(&self, args: &[&str], input: &[u8]) -> Result<std::process::Output, GpgError> {
         let mut command = Command::new(&self.program);
         if let Some(homedir) = &self.homedir {
             command.arg("--homedir").arg(homedir);
@@ -85,14 +105,24 @@ impl GpgCli {
         };
         let (written, output) = tokio::join!(write, child.wait_with_output());
         let output = output?;
-        if !output.status.success() {
-            return Err(GpgError::Gpg {
-                code: output.status.code(),
-                stderr: String::from_utf8_lossy(&output.stderr).trim().to_owned(),
-            });
+        // A gpg that failed early stops reading: a broken pipe is then no news.
+        if output.status.success() {
+            written?;
         }
-        written?;
-        Ok(output.stdout)
+        Ok(output)
+    }
+}
+
+/// `gpg` ran but failed: its own explanation, without the machine-readable status lines.
+fn failure(output: &std::process::Output) -> GpgError {
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let human: Vec<_> = stderr
+        .lines()
+        .filter(|line| !line.starts_with("[GNUPG:] "))
+        .collect();
+    GpgError::Gpg {
+        code: output.status.code(),
+        stderr: human.join("\n").trim().to_owned(),
     }
 }
 
@@ -102,6 +132,7 @@ impl Cipher for GpgCli {
         &self,
         plaintext: &str,
         recipients: &[Fingerprint],
+        signer: Option<&Fingerprint>,
     ) -> Result<String, GpgError> {
         // The link pins an exact fingerprint chosen by the user: that is the trust
         // decision, so the web of trust is not consulted.
@@ -109,8 +140,38 @@ impl Cipher for GpgCli {
         for recipient in recipients {
             args.extend(["--recipient", recipient.as_str()]);
         }
+        if let Some(signer) = signer {
+            args.extend(["--sign", "--local-user", signer.as_str()]);
+        }
         let armored = self.run(&args, plaintext.as_bytes()).await?;
         String::from_utf8(armored).map_err(|_| GpgError::NotUtf8)
+    }
+
+    async fn sign(&self, plaintext: &str, signer: &Fingerprint) -> Result<String, GpgError> {
+        let args = ["--armor", "--clearsign", "--local-user", signer.as_str()];
+        let armored = self.run(&args, plaintext.as_bytes()).await?;
+        String::from_utf8(armored).map_err(|_| GpgError::NotUtf8)
+    }
+
+    async fn open(&self, armored: &str) -> Result<Opened, GpgError> {
+        let output = self
+            .exec(&["--status-fd", "2", "--decrypt"], armored.as_bytes())
+            .await?;
+        // gpg exits with an error on a bad signature but still prints the text: the
+        // signature is judged first, so that the text is never handed over with it.
+        let status = String::from_utf8_lossy(&output.stderr);
+        let signature = parse_status(&status)?;
+        // A signature by a key that is not in the keyring also makes gpg exit with an
+        // error, with the text printed all the same: that case is not a failure.
+        let unverifiable = matches!(signature, Signature::UnknownKey { .. })
+            && !status.lines().any(|line| {
+                line.starts_with("[GNUPG:] DECRYPTION_FAILED") || line.starts_with("[GNUPG:] ERROR")
+            });
+        if !output.status.success() && !unverifiable {
+            return Err(failure(&output));
+        }
+        let text = String::from_utf8(output.stdout).map_err(|_| GpgError::NotUtf8)?;
+        Ok(Opened { text, signature })
     }
 
     async fn decrypt(&self, armored: &str) -> Result<String, GpgError> {

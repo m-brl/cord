@@ -15,6 +15,7 @@ pub fn map(state: &UiState, key: KeyEvent) -> Option<Action> {
     }
     match state.mode {
         Mode::Normal => normal(state, key.code, ctrl),
+        Mode::Select => selecting(state, key.code),
         Mode::Insert | Mode::Command | Mode::Search => editing(state.mode, key),
     }
 }
@@ -26,6 +27,23 @@ fn help_open(code: KeyCode) -> Option<Action> {
         KeyCode::Char('k') | KeyCode::Up => Some(Action::Up),
         _ => None,
     }
+}
+
+/// Keys while a message is selected: move, act on it, or leave.
+fn selecting(state: &UiState, code: KeyCode) -> Option<Action> {
+    let action = match code {
+        KeyCode::Char('j') | KeyCode::Down => Action::Down,
+        KeyCode::Char('k') | KeyCode::Up => Action::Up,
+        KeyCode::Char('g') if state.pending_g => Action::Top,
+        KeyCode::Char('g') => Action::PendingG,
+        KeyCode::Char('G') | KeyCode::End => Action::Bottom,
+        KeyCode::Home => Action::Top,
+        KeyCode::Char('r') => Action::Reply,
+        KeyCode::Enter => Action::Reveal,
+        KeyCode::Esc | KeyCode::Char('q') => Action::Cancel,
+        _ => return None,
+    };
+    Some(action)
 }
 
 fn normal(state: &UiState, code: KeyCode, ctrl: bool) -> Option<Action> {
@@ -46,6 +64,8 @@ fn normal(state: &UiState, code: KeyCode, ctrl: bool) -> Option<Action> {
         KeyCode::Char('l') | KeyCode::Right | KeyCode::Enter => Action::Activate,
         KeyCode::Tab | KeyCode::BackTab => Action::ToggleFocus,
         KeyCode::Char('i' | 'a') => Action::Insert,
+        KeyCode::Char('s') => Action::Select,
+        KeyCode::Esc => Action::Cancel,
         KeyCode::Char(':') => Action::Command,
         KeyCode::Char('/') => Action::Search,
         KeyCode::Char('?') => Action::ShowHelp,
@@ -103,12 +123,31 @@ mod tests {
         assert_eq!(map(key(KeyCode::Char('h'))), Some(Action::FocusSidebar));
         assert_eq!(map(key(KeyCode::Tab)), Some(Action::ToggleFocus));
         assert_eq!(map(key(KeyCode::Char('i'))), Some(Action::Insert));
+        assert_eq!(map(key(KeyCode::Char('s'))), Some(Action::Select));
         assert_eq!(map(key(KeyCode::Char(':'))), Some(Action::Command));
         assert_eq!(map(key(KeyCode::Char('/'))), Some(Action::Search));
         assert_eq!(map(ctrl('d')), Some(Action::HalfPageDown));
         assert_eq!(map(ctrl('u')), Some(Action::HalfPageUp));
         assert_eq!(map(ctrl('x')), None);
         assert_eq!(map(key(KeyCode::Char('z'))), None);
+    }
+
+    #[test]
+    fn selecting_a_message_moves_acts_and_cancels() {
+        let mut state = UiState {
+            mode: Mode::Select,
+            ..UiState::default()
+        };
+        let map = |state: &UiState, k| map(state, k);
+        assert_eq!(map(&state, key(KeyCode::Char('j'))), Some(Action::Down));
+        assert_eq!(map(&state, key(KeyCode::Up)), Some(Action::Up));
+        assert_eq!(map(&state, key(KeyCode::Char('G'))), Some(Action::Bottom));
+        assert_eq!(map(&state, key(KeyCode::Char('r'))), Some(Action::Reply));
+        assert_eq!(map(&state, key(KeyCode::Esc)), Some(Action::Cancel));
+        assert_eq!(map(&state, key(KeyCode::Char('i'))), None, "no typing");
+        assert_eq!(map(&state, key(KeyCode::Char('g'))), Some(Action::PendingG));
+        state.pending_g = true;
+        assert_eq!(map(&state, key(KeyCode::Char('g'))), Some(Action::Top));
     }
 
     #[test]
@@ -196,7 +235,13 @@ mod tests {
 
     #[test]
     fn ctrl_c_quits_everywhere() {
-        for mode in [Mode::Normal, Mode::Insert, Mode::Command, Mode::Search] {
+        for mode in [
+            Mode::Normal,
+            Mode::Insert,
+            Mode::Command,
+            Mode::Search,
+            Mode::Select,
+        ] {
             let state = UiState {
                 mode,
                 ..UiState::default()

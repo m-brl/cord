@@ -257,6 +257,20 @@ async fn connects_fills_cache_and_sends_messages() {
     }
 
     client
+        .send_reply(Snowflake(11), Snowflake(77), "answer", Vec::new())
+        .await
+        .unwrap();
+    {
+        let requests = http.requests.lock().unwrap();
+        let body: Value = serde_json::from_slice(requests[2].body.as_ref().unwrap()).unwrap();
+        assert_eq!(body["content"], "answer");
+        assert_eq!(
+            body["message_reference"],
+            json!({"message_id": "77", "channel_id": "11", "guild_id": "10"})
+        );
+    }
+
+    client
         .subscribe_guild(Snowflake(10), &[Snowflake(11)])
         .await
         .unwrap();

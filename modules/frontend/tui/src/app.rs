@@ -12,7 +12,8 @@ use tokio::task::JoinSet;
 
 use crate::action::{self, Effect};
 use crate::events::{self, Exit};
-use crate::state::UiState;
+use crate::gpg::Gpg;
+use crate::state::{Mode, UiState};
 use crate::tasks::{self, Outcome};
 use crate::{keymap, ui};
 
@@ -20,12 +21,13 @@ use crate::{keymap, ui};
 pub struct App {
     client: Arc<Client>,
     events: broadcast::Receiver<ClientEvent>,
+    gpg: Gpg,
     state: UiState,
     tasks: JoinSet<Outcome>,
 }
 
 impl App {
-    pub fn new(client: Client, events: broadcast::Receiver<ClientEvent>) -> Self {
+    pub fn new(client: Client, events: broadcast::Receiver<ClientEvent>, gpg: Gpg) -> Self {
         let mut state = UiState::default();
         match client.state().starred() {
             Ok(starred) => state.starred = starred,
@@ -34,6 +36,7 @@ impl App {
         Self {
             client: Arc::new(client),
             events,
+            gpg,
             state,
             tasks: JoinSet::new(),
         }
@@ -78,6 +81,10 @@ impl App {
         let mut viewport = self.state.viewport;
         terminal.draw(|frame| viewport = ui::draw(frame, &self.state, &cache))?;
         self.state.viewport = viewport;
+        if self.state.mode == Mode::Select {
+            // The frame scrolled to keep the selected message in view.
+            self.state.scroll = viewport.scroll;
+        }
         Ok(())
     }
 
@@ -102,7 +109,8 @@ impl App {
         match effect {
             Some(Effect::Quit) => Some(Exit::success()),
             Some(effect) => {
-                self.tasks.spawn(tasks::run(self.client.clone(), effect));
+                self.tasks
+                    .spawn(tasks::run(self.client.clone(), self.gpg.clone(), effect));
                 None
             }
             None => None,

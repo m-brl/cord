@@ -88,7 +88,7 @@ impl Behavior for GpgBehavior {
 
         let armored = self
             .cipher
-            .encrypt(text.content, &keys)
+            .encrypt(text.content, &keys, None)
             .await
             .map_err(|e| fail("encryption failed", e))?;
         let len = armored.chars().count();
@@ -146,6 +146,7 @@ mod tests {
             &self,
             plaintext: &str,
             recipients: &[Fingerprint],
+            _signer: Option<&Fingerprint>,
         ) -> Result<String, GpgError> {
             if self.fail {
                 return Err(GpgError::Gpg {
@@ -162,6 +163,14 @@ mod tests {
                 .strip_prefix(&format!("{ARMOR_HEADER}\n"))
                 .map(str::to_owned)
                 .ok_or(GpgError::NotUtf8)
+        }
+
+        async fn sign(&self, _: &str, _: &Fingerprint) -> Result<String, GpgError> {
+            unimplemented!("the behavior never signs")
+        }
+
+        async fn open(&self, _: &str) -> Result<crate::Opened, GpgError> {
+            unimplemented!("the behavior never opens")
         }
 
         async fn has_public_key(&self, _: &Fingerprint) -> Result<bool, GpgError> {

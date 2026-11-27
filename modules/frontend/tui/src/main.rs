@@ -70,9 +70,9 @@ async fn main() -> ExitCode {
         return ExitCode::FAILURE;
     }
 
-    // Behavioral modules are registered here.
+    // Behavioral modules are registered here. GPG is not one of them: it only acts when
+    // asked (`:sign`, `:encrypt`, Enter on a message), see `tasks`.
     let builder = ClientBuilder::new()
-        .behavior(gpg.behavior())
         .state_db(state)
         .message_capacity(MESSAGE_CAPACITY);
 
@@ -84,7 +84,7 @@ async fn main() -> ExitCode {
         }
     };
 
-    let mut app = App::new(client, events);
+    let mut app = App::new(client, events, gpg);
     let mut terminal = ratatui::init();
     // Lets terminals that support it report Shift+Enter apart from Enter.
     let enhanced = crossterm::terminal::supports_keyboard_enhancement().unwrap_or(false);

@@ -15,7 +15,10 @@ use crate::state::{Focus, History, Mode, Status, UiState, Viewport};
 const SIDEBAR_WIDTH: u16 = 28;
 const ACCENT: Color = Color::Cyan;
 const MAX_INPUT_LINES: usize = 8;
-const MAX_COMPLETIONS: u16 = 8;
+const MAX_COMPLETIONS: u16 = 10;
+const SELECTED_BG: Color = Color::Indexed(236);
+/// Longest preview of the message being answered, in the input title.
+const REPLY_PREVIEW: usize = 40;
 
 /// Draws everything; returns the measures of the message view, for scrolling.
 pub fn draw(frame: &mut Frame<'_>, state: &UiState, cache: &Cache) -> Viewport {
@@ -35,7 +38,7 @@ pub fn draw(frame: &mut Frame<'_>, state: &UiState, cache: &Cache) -> Viewport {
     draw_presence(frame, presence, state);
     draw_header(frame, header, state, cache);
     let viewport = draw_messages(frame, messages, state, cache);
-    draw_input(frame, input, state);
+    draw_input(frame, input, state, cache);
     draw_status(frame, status, state);
     draw_completions(frame, main, status, state);
     draw_search_results(frame, main, status, state, cache);
@@ -160,7 +163,8 @@ fn draw_header(frame: &mut Frame<'_>, area: Rect, state: &UiState, cache: &Cache
 }
 
 fn draw_messages(frame: &mut Frame<'_>, area: Rect, state: &UiState, cache: &Cache) -> Viewport {
-    let active = state.focus == Focus::Messages && state.mode == Mode::Normal;
+    let active =
+        state.focus == Focus::Messages && matches!(state.mode, Mode::Normal | Mode::Select);
     let title = match state.history {
         History::Loading => "messages (loading older…)",
         History::Exhausted if state.scroll > 0 => "messages (start)",
@@ -183,23 +187,50 @@ fn draw_messages(frame: &mut Frame<'_>, area: Rect, state: &UiState, cache: &Cac
         return Viewport {
             height: inner.height,
             max_scroll: 0,
+            scroll: 0,
         };
     };
 
-    let lines: Vec<_> = cache
-        .messages()
-        .in_channel(channel_id)
-        .flat_map(|m| format::message_lines(cache, m))
-        .collect();
+    let mut lines = Vec::new();
+    // Screen rows above the current message, and those of the selected one.
+    let mut row = 0;
+    let mut selected = None;
+    for message in cache.messages().in_channel(channel_id) {
+        let mut message_lines =
+            format::message_lines(cache, message, state.reveals.get(&message.id));
+        let rows = Paragraph::new(message_lines.clone())
+            .wrap(Wrap { trim: false })
+            .line_count(inner.width);
+        if state.mode == Mode::Select && state.selected == Some(message.id) {
+            message_lines = message_lines
+                .into_iter()
+                .map(|line| line.patch_style(Style::new().bg(SELECTED_BG)))
+                .collect();
+            selected = Some((row, row + rows));
+        }
+        row += rows;
+        lines.extend(message_lines);
+    }
     let paragraph = Paragraph::new(lines).wrap(Wrap { trim: false });
-    let total = u16::try_from(paragraph.line_count(inner.width)).unwrap_or(u16::MAX);
+    let total = u16::try_from(row).unwrap_or(u16::MAX);
     let max_scroll = total.saturating_sub(inner.height);
     // Bottom-anchored: `scroll` counts lines up from the newest message.
-    let offset = max_scroll - state.scroll.min(max_scroll);
+    let mut offset = max_scroll - state.scroll.min(max_scroll);
+    if let Some((top, bottom)) = selected {
+        // Scrolls just enough to bring the selected message into view.
+        let top = u16::try_from(top).unwrap_or(u16::MAX);
+        let bottom = u16::try_from(bottom).unwrap_or(u16::MAX);
+        if top < offset {
+            offset = top;
+        } else if bottom > offset.saturating_add(inner.height) {
+            offset = (bottom - inner.height).min(top);
+        }
+    }
     frame.render_widget(paragraph.scroll((offset, 0)), inner);
     Viewport {
         height: inner.height,
         max_scroll,
+        scroll: max_scroll - offset,
     }
 }
 
@@ -209,10 +240,34 @@ fn input_height(state: &UiState) -> u16 {
     lines as u16 + 2
 }
 
-/// "message", followed by the files that go with it.
-fn input_title(state: &UiState) -> String {
+/// "message", the message it answers, and the files that go with it.
+fn input_title(state: &UiState, cache: &Cache) -> String {
+    let mut title = "message".to_owned();
+    let replied = state
+        .current
+        .zip(state.reply_to)
+        .and_then(|(channel_id, id)| cache.messages().get(channel_id, id));
+    if let Some(message) = replied {
+        let preview: String = format::message_preview(cache, message)
+            .chars()
+            .take(REPLY_PREVIEW)
+            .collect();
+        title = format!("reply to {preview}");
+    } else if state.reply_to.is_some() {
+        title = "reply".to_owned();
+    }
+    let mut marks = Vec::new();
+    if state.protection.sign {
+        marks.push("signed");
+    }
+    if state.protection.encrypt {
+        marks.push("encrypted");
+    }
+    if !marks.is_empty() {
+        title = format!("{title} [{}]", marks.join(", "));
+    }
     if state.attachments.is_empty() {
-        return "message".to_owned();
+        return title;
     }
     let names: Vec<_> = state
         .attachments
@@ -222,12 +277,12 @@ fn input_title(state: &UiState) -> String {
                 .map_or_else(|| p.to_string_lossy(), |n| n.to_string_lossy())
         })
         .collect();
-    format!("message + {}", names.join(", "))
+    format!("{title} + {}", names.join(", "))
 }
 
-fn draw_input(frame: &mut Frame<'_>, area: Rect, state: &UiState) {
+fn draw_input(frame: &mut Frame<'_>, area: Rect, state: &UiState, cache: &Cache) {
     let insert = state.mode == Mode::Insert;
-    let block = panel(input_title(state), insert);
+    let block = panel(input_title(state, cache), insert);
     let inner = block.inner(area);
     frame.render_widget(block, area);
     if state.input.is_empty() && !insert {
@@ -365,6 +420,7 @@ fn draw_status(frame: &mut Frame<'_>, area: Rect, state: &UiState) {
         Mode::Insert => (" INSERT ", Color::Green),
         Mode::Command => (" COMMAND ", Color::Magenta),
         Mode::Search => (" SEARCH ", Color::Yellow),
+        Mode::Select => (" SELECT ", Color::LightBlue),
     };
     let mut spans = vec![
         Span::styled(
@@ -496,6 +552,37 @@ mod tests {
     }
 
     #[test]
+    fn selecting_scrolls_to_the_message_and_replying_shows_it_in_the_title() {
+        let mut cache = cache();
+        cache.messages_mut().insert_many((0..20).map(|i| {
+            let mut m = message(GENERAL, Some(GUILD), 1, &format!("line {i}"));
+            m.id = cord_core::model::Snowflake(100 + i);
+            m
+        }));
+        let mut state = UiState::default();
+        state.open(GENERAL);
+        state.mode = Mode::Select;
+        state.selected = Some(cord_core::model::Snowflake(101));
+
+        let (screen, viewport) = render(&state, &cache);
+        assert!(
+            screen.contains("line 1") && !screen.contains("line 19"),
+            "{screen}"
+        );
+        assert_eq!(
+            viewport.scroll, 14,
+            "one line above the oldest, 14 from the bottom"
+        );
+        assert!(screen.contains(" SELECT "));
+
+        state.mode = Mode::Insert;
+        state.selected = None;
+        state.reply_to = Some(cord_core::model::Snowflake(101));
+        let (screen, _) = render(&state, &cache);
+        assert!(screen.contains("reply to MeNick: line 1"), "{screen}");
+    }
+
+    #[test]
     fn help_panel_lists_keys_and_commands() {
         let state = UiState {
             help_open: true,
@@ -523,7 +610,9 @@ mod tests {
             ..UiState::default()
         };
         complete::complete(&mut state.command, &mut state.completion);
-        let (screen, _) = render(&state, &cache());
+        // One row per command, plus the borders and the command line.
+        let height = u16::try_from(crate::commands::ALL.len()).unwrap() + 5;
+        let (screen, _) = render_sized(&state, &cache(), 100, height);
         for command in crate::commands::ALL {
             assert!(
                 screen.contains(&command.usage()),

@@ -37,10 +37,22 @@ pub fn sections() -> Vec<Section> {
                 ("h l / ← →", "focus the sidebar / open the entry"),
                 ("Tab", "switch between sidebar and messages"),
                 ("i a", "write a message (insert mode)"),
+                ("s", "select a message, to act on it"),
+                ("Esc", "drop the reply being prepared"),
                 (":", "type a command"),
                 ("/", "search: @ people, # text channels, * servers"),
                 ("?", "this help"),
                 ("Ctrl-c", "quit"),
+            ]),
+        },
+        Section {
+            title: "Select mode (s)",
+            rows: rows(&[
+                ("j k / ↓ ↑", "older / newer message"),
+                ("gg G / Home End", "oldest / newest message"),
+                ("r", "reply to it (then write, insert mode)"),
+                ("Enter", "decrypt / verify a PGP message, or hide it again"),
+                ("Esc q", "leave"),
             ]),
         },
         Section {

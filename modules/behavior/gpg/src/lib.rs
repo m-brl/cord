@@ -14,10 +14,14 @@ mod behavior;
 mod cipher;
 mod error;
 mod fingerprint;
+mod message;
+mod signature;
 mod store;
 
 pub use behavior::{ARMOR_HEADER, DEFAULT_MAX_LEN, GpgBehavior, NAME, is_encrypted};
 pub use cipher::{Cipher, GpgCli};
 pub use error::GpgError;
 pub use fingerprint::Fingerprint;
+pub use message::{Armor, Authorship, Protection, Revealed, SIGNED_HEADER, armor, protect, reveal};
+pub use signature::{Opened, Signature};
 pub use store::{Link, LinkStore};

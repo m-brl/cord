@@ -9,7 +9,7 @@ use cord_gateway::payload::{
 };
 use cord_gateway::{GatewayError, GatewayHandle};
 use cord_http::{CreateMessage, GetMessages, HttpClient, Upload};
-use cord_model::{Message, Snowflake, Status};
+use cord_model::{Message, MessageReference, Snowflake, Status};
 use cord_state::StateDb;
 use tokio::sync::broadcast;
 use tokio::task::JoinHandle;
@@ -91,12 +91,41 @@ impl Client {
         content: impl Into<String>,
         files: Vec<Upload>,
     ) -> Result<Message, CoreError> {
-        let mut content = content.into();
+        self.send(channel_id, content.into(), files, None).await
+    }
+
+    /// Like [`Client::send_message_with_files`], as a reply to `reply_to`, a message of
+    /// the same channel.
+    pub async fn send_reply(
+        &self,
+        channel_id: Snowflake,
+        reply_to: Snowflake,
+        content: impl Into<String>,
+        files: Vec<Upload>,
+    ) -> Result<Message, CoreError> {
+        self.send(channel_id, content.into(), files, Some(reply_to))
+            .await
+    }
+
+    async fn send(
+        &self,
+        channel_id: Snowflake,
+        mut content: String,
+        files: Vec<Upload>,
+        reply_to: Option<Snowflake>,
+    ) -> Result<Message, CoreError> {
         if !content.is_empty() {
             let target = self.send_target(channel_id);
             self.behaviors.on_send(&target, &mut content).await?;
         }
-        let body = CreateMessage::text(content);
+        let mut body = CreateMessage::text(content);
+        if let Some(message_id) = reply_to {
+            body = body.reply_to(MessageReference {
+                message_id: Some(message_id),
+                channel_id: Some(channel_id),
+                guild_id: self.guild_of(channel_id),
+            });
+        }
         let mut message = if files.is_empty() {
             self.http.create_message(channel_id, &body).await?
         } else {

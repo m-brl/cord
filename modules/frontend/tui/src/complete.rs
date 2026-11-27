@@ -89,6 +89,13 @@ pub fn candidates(line: &str) -> (usize, Vec<Candidate>) {
             .filter(|word| word.starts_with(argument))
             .map(|word| candidate(word.to_owned(), word.to_owned()))
             .collect(),
+        // Only the subcommand is completed; the key is typed or pasted.
+        Some(Kind::Gpg) if argument.contains(char::is_whitespace) => Vec::new(),
+        Some(Kind::Gpg) => ["link"]
+            .into_iter()
+            .filter(|word| word.starts_with(argument))
+            .map(|word| candidate(word.to_owned(), word.to_owned()))
+            .collect(),
         Some(Kind::Detach) => ["all"]
             .into_iter()
             .filter(|word| word.starts_with(argument))

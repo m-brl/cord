@@ -1,10 +1,10 @@
-//! The GPG module as wired by the TUI: one link store and one cipher, behind the
-//! behavior registered on the client.
+//! The GPG module as wired by the TUI: one link store and one cipher. Nothing is signed,
+//! encrypted or opened unless the user asks (`:sign`, `:encrypt`, Enter on a message).
 
 use std::io;
 use std::sync::Arc;
 
-use cord_gpg::{Cipher, GpgBehavior, GpgCli, GpgError, LinkStore};
+use cord_gpg::{Cipher, GpgCli, GpgError, LinkStore};
 
 #[derive(Debug, Clone)]
 pub struct Gpg {
@@ -25,9 +25,5 @@ impl Gpg {
             store: Arc::new(LinkStore::open(&path)?),
             cipher: Arc::new(GpgCli::new()),
         })
-    }
-
-    pub fn behavior(&self) -> Arc<GpgBehavior> {
-        Arc::new(GpgBehavior::new(self.store.clone(), self.cipher.clone()))
     }
 }

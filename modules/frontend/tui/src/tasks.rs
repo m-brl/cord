@@ -5,11 +5,13 @@ use std::sync::Arc;
 
 use cord_core::cache::Cache;
 use cord_core::http::{GetMessages, Upload};
-use cord_core::model::{Snowflake, Status as Availability};
+use cord_core::model::{ChannelType, Snowflake, Status as Availability};
 use cord_core::{Client, CoreError};
+use cord_gpg::{DEFAULT_MAX_LEN, Fingerprint, GpgError, Protection, Revealed};
 
 use crate::action::Effect;
-use crate::state::{History, UiState};
+use crate::gpg::Gpg;
+use crate::state::{History, Reveal, UiState};
 
 /// Messages fetched when opening a channel, and per page of history.
 const PAGE: u8 = 50;
@@ -26,6 +28,15 @@ pub enum Outcome {
     Sent,
     /// The star was saved (or it was not: the error says so).
     StarSaved,
+    GpgLinked {
+        name: String,
+        fingerprint: Fingerprint,
+    },
+    /// An armored message was opened (or could not be).
+    Revealed {
+        message_id: Snowflake,
+        result: Result<Revealed, GpgError>,
+    },
     StatusSet {
         status: Availability,
         text: Option<String>,
@@ -33,13 +44,15 @@ pub enum Outcome {
     SendFailed {
         text: String,
         attachments: Vec<PathBuf>,
+        reply_to: Option<Snowflake>,
+        protection: Protection,
         error: CoreError,
     },
     Failed(CoreError),
 }
 
 /// Runs one effect. [`Effect::Quit`] is handled by the app and does nothing here.
-pub async fn run(client: Arc<Client>, effect: Effect) -> Outcome {
+pub async fn run(client: Arc<Client>, gpg: Gpg, effect: Effect) -> Outcome {
     match effect {
         Effect::Open(channel_id) => match open(&client, channel_id).await {
             Ok(()) => Outcome::Opened,
@@ -65,13 +78,35 @@ pub async fn run(client: Arc<Client>, effect: Effect) -> Outcome {
             channel_id,
             text,
             attachments,
-        } => match send(&client, channel_id, &text, &attachments).await {
+            reply_to,
+            protection,
+        } => match send(
+            &client,
+            &gpg,
+            channel_id,
+            &text,
+            &attachments,
+            reply_to,
+            protection,
+        )
+        .await
+        {
             Ok(()) => Outcome::Sent,
             Err(error) => Outcome::SendFailed {
                 text,
                 attachments,
+                reply_to,
+                protection,
                 error,
             },
+        },
+        Effect::Reveal {
+            message_id,
+            content,
+            author,
+        } => Outcome::Revealed {
+            message_id,
+            result: cord_gpg::reveal(&gpg.store, &*gpg.cipher, &content, Some(author)).await,
         },
         Effect::SetStatus { status, text } => {
             match client.set_status(status, text.as_deref()).await {
@@ -83,17 +118,58 @@ pub async fn run(client: Arc<Client>, effect: Effect) -> Outcome {
             Ok(()) => Outcome::StarSaved,
             Err(error) => Outcome::Failed(error.into()),
         },
+        Effect::GpgLink {
+            user_id,
+            name,
+            fingerprint,
+        } => match gpg.store.link(user_id, &fingerprint) {
+            Ok(()) => Outcome::GpgLinked { name, fingerprint },
+            Err(error) => Outcome::Failed(CoreError::Task(format!("cannot link: {error}"))),
+        },
         Effect::Quit => Outcome::Opened,
     }
 }
 
-/// Reads the files, then sends the message with them.
+/// Signs and/or encrypts the text if asked to (never falling back to clear text), reads the
+/// files, then sends the message with them.
 async fn send(
     client: &Client,
+    gpg: &Gpg,
     channel_id: Snowflake,
     text: &str,
     attachments: &[PathBuf],
+    reply_to: Option<Snowflake>,
+    protection: Protection,
 ) -> Result<(), CoreError> {
+    let protected;
+    let text = if protection.is_none() {
+        text
+    } else {
+        let (to, me) = {
+            let cache = client.cache().read();
+            let to = cache
+                .channels()
+                .get(channel_id)
+                .filter(|channel| channel.kind == ChannelType::Dm)
+                .and_then(|channel| match channel.recipient_ids().as_slice() {
+                    [user] => Some(*user),
+                    _ => None,
+                });
+            (to, cache.users().current_user_id())
+        };
+        protected = cord_gpg::protect(
+            &gpg.store,
+            &*gpg.cipher,
+            protection,
+            to,
+            me,
+            text,
+            DEFAULT_MAX_LEN,
+        )
+        .await
+        .map_err(|error| CoreError::Task(error.to_string()))?;
+        &protected
+    };
     let mut files = Vec::with_capacity(attachments.len());
     for path in attachments {
         let data = tokio::fs::read(path)
@@ -104,10 +180,15 @@ async fn send(
             .map_or_else(|| "file".to_owned(), |n| n.to_string_lossy().into_owned());
         files.push(Upload { filename, data });
     }
-    client
-        .send_message_with_files(channel_id, text, files)
-        .await
-        .map(drop)
+    match reply_to {
+        Some(message_id) => client.send_reply(channel_id, message_id, text, files).await,
+        None => {
+            client
+                .send_message_with_files(channel_id, text, files)
+                .await
+        }
+    }
+    .map(drop)
 }
 
 /// Messages kept on disk first (shown at once), then the guild subscription, the
@@ -152,14 +233,39 @@ pub fn apply(outcome: Outcome, state: &mut UiState, cache: &Cache) {
                 state.custom_status.as_deref(),
             ));
         }
+        Outcome::GpgLinked { name, fingerprint } => {
+            state.info(format!("linked {name} to key {fingerprint}"));
+        }
+        Outcome::Revealed { message_id, result } => {
+            // Hiding the message meanwhile (or leaving the channel) cancels the opening.
+            if state.reveals.get(&message_id) != Some(&Reveal::Pending) {
+                return;
+            }
+            let reveal = match result {
+                Ok(revealed) => Reveal::Shown(revealed),
+                Err(GpgError::BadSignature(why)) => Reveal::BadSignature(why),
+                Err(error) => Reveal::Failed(error.to_string()),
+            };
+            state.reveals.insert(message_id, reveal);
+            if matches!(state.status, Some(crate::state::Status::Info(_))) {
+                state.status = None;
+            }
+        }
         Outcome::Failed(error) => state.error(error.to_string()),
         Outcome::SendFailed {
             text,
             attachments,
+            reply_to,
+            protection,
             error,
         } => {
+            state.protection.sign |= protection.sign;
+            state.protection.encrypt |= protection.encrypt;
             if state.input.is_empty() {
                 state.input.set(text);
+            }
+            if state.reply_to.is_none() {
+                state.reply_to = reply_to;
             }
             // Files attached since come after the ones that failed.
             state.attachments.splice(0..0, attachments);
@@ -247,6 +353,8 @@ mod tests {
             Outcome::SendFailed {
                 text: "hello".to_owned(),
                 attachments: vec![PathBuf::from("/tmp/a.txt")],
+                reply_to: Some(Snowflake(7)),
+                protection: Protection::default(),
                 error,
             },
             &mut state,
@@ -254,6 +362,96 @@ mod tests {
         );
         assert_eq!(state.input.text(), "hello");
         assert_eq!(state.attachments, [PathBuf::from("/tmp/a.txt")]);
+        assert_eq!(state.reply_to, Some(Snowflake(7)));
         assert!(matches!(state.status, Some(crate::state::Status::Error(_))));
+    }
+
+    fn revealed(authorship: cord_gpg::Authorship) -> Result<Revealed, GpgError> {
+        Ok(Revealed {
+            text: "secret".to_owned(),
+            authorship,
+        })
+    }
+
+    #[test]
+    fn an_opened_message_is_kept_for_display() {
+        let cache = cache();
+        let mut state = UiState::default();
+        state.reveals.insert(Snowflake(7), Reveal::Pending);
+        state.info("opening…");
+        apply(
+            Outcome::Revealed {
+                message_id: Snowflake(7),
+                result: revealed(cord_gpg::Authorship::Unsigned),
+            },
+            &mut state,
+            &cache,
+        );
+        assert!(matches!(
+            state.reveals.get(&Snowflake(7)),
+            Some(Reveal::Shown(r)) if r.text == "secret"
+        ));
+        assert_eq!(state.status, None);
+    }
+
+    #[test]
+    fn a_bad_signature_is_kept_apart_from_other_failures() {
+        let cache = cache();
+        let mut state = UiState::default();
+        for (id, error) in [
+            (7, GpgError::BadSignature("altered".to_owned())),
+            (8, GpgError::NotUtf8),
+        ] {
+            state.reveals.insert(Snowflake(id), Reveal::Pending);
+            apply(
+                Outcome::Revealed {
+                    message_id: Snowflake(id),
+                    result: Err(error),
+                },
+                &mut state,
+                &cache,
+            );
+        }
+        assert!(matches!(
+            state.reveals[&Snowflake(7)],
+            Reveal::BadSignature(_)
+        ));
+        assert!(matches!(state.reveals[&Snowflake(8)], Reveal::Failed(_)));
+    }
+
+    #[test]
+    fn an_opening_that_was_cancelled_is_dropped() {
+        let cache = cache();
+        let mut state = UiState::default();
+        apply(
+            Outcome::Revealed {
+                message_id: Snowflake(7),
+                result: revealed(cord_gpg::Authorship::Unsigned),
+            },
+            &mut state,
+            &cache,
+        );
+        assert!(state.reveals.is_empty(), "the clear text is not kept");
+    }
+
+    #[test]
+    fn a_failed_protected_send_keeps_the_protection() {
+        let cache = cache();
+        let mut state = UiState::default();
+        apply(
+            Outcome::SendFailed {
+                text: "hello".to_owned(),
+                attachments: Vec::new(),
+                reply_to: None,
+                protection: Protection {
+                    encrypt: true,
+                    sign: false,
+                },
+                error: CoreError::Task("boom".to_owned()),
+            },
+            &mut state,
+            &cache,
+        );
+        assert!(state.protection.encrypt && !state.protection.sign);
     }
 }

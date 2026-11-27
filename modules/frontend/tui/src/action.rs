@@ -4,10 +4,11 @@ use std::path::PathBuf;
 
 use cord_core::cache::Cache;
 use cord_core::model::{Snowflake, Status as Availability};
+use cord_gpg::{Fingerprint, Protection};
 
 use crate::search::{self, Target};
 use crate::sidebar::{self, Entry};
-use crate::state::{Focus, History, Mode, UiState};
+use crate::state::{Focus, History, Mode, Reveal, UiState};
 use crate::{commands, complete, help};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -25,6 +26,12 @@ pub enum Action {
     /// Opens the channel or toggles the guild under the sidebar cursor.
     Activate,
     Insert,
+    /// `s`: selects a message, to act on it.
+    Select,
+    /// In select mode, `r`: answers the selected message.
+    Reply,
+    /// In select mode, Enter: opens the selected PGP message, or hides it again.
+    Reveal,
     Command,
     /// `/`: search people, channels and servers.
     Search,
@@ -61,6 +68,16 @@ pub enum Effect {
         channel_id: Snowflake,
         text: String,
         attachments: Vec<PathBuf>,
+        /// The message this one answers.
+        reply_to: Option<Snowflake>,
+        /// Signed and/or encrypted, if asked for.
+        protection: Protection,
+    },
+    /// Opens an armored message (decrypts it, checks its signature) written by `author`.
+    Reveal {
+        message_id: Snowflake,
+        content: String,
+        author: Snowflake,
     },
     /// `text` is shown behind the status: `None` leaves it as it is, an empty one clears it.
     SetStatus {
@@ -71,6 +88,12 @@ pub enum Effect {
     SetStar {
         id: Snowflake,
         starred: bool,
+    },
+    /// Links a user to a key of the local keyring; `name` is what the user is called.
+    GpgLink {
+        user_id: Snowflake,
+        name: String,
+        fingerprint: Fingerprint,
     },
     Quit,
 }
@@ -97,6 +120,15 @@ pub fn apply(action: Action, state: &mut UiState, cache: &Cache) -> Option<Effec
         }
         Action::Insert if state.current.is_some() => state.mode = Mode::Insert,
         Action::Insert => state.error("open a channel first"),
+        Action::Select => start_select(state, cache),
+        Action::Reply if state.mode == Mode::Select => {
+            state.reply_to = state.selected.take();
+            state.mode = Mode::Insert;
+            state.info("replying: Enter sends, Esc then Esc again drops the reply");
+        }
+        Action::Reply => {}
+        Action::Reveal if state.mode == Mode::Select => return reveal(state, cache),
+        Action::Reveal => {}
         Action::Command => {
             state.mode = Mode::Command;
             state.command.take();
@@ -106,7 +138,14 @@ pub fn apply(action: Action, state: &mut UiState, cache: &Cache) -> Option<Effec
             state.search.take();
             state.search_selected = 0;
         }
-        Action::Cancel => state.mode = Mode::Normal,
+        Action::Cancel => {
+            // Escape in normal mode drops the reply that was being prepared.
+            if state.mode == Mode::Normal {
+                state.reply_to = None;
+            }
+            state.selected = None;
+            state.mode = Mode::Normal;
+        }
         Action::ShowHelp => state.open_help(),
         Action::CloseHelp => {}
         Action::Complete if state.mode == Mode::Command => {
@@ -122,6 +161,9 @@ pub fn apply(action: Action, state: &mut UiState, cache: &Cache) -> Option<Effec
             } else {
                 state.search_selected.saturating_sub(1)
             };
+        }
+        Action::Down | Action::Up | Action::Top | Action::Bottom if state.mode == Mode::Select => {
+            return move_selection(action, state, cache);
         }
         Action::Type(c) => {
             editor(state).insert(c);
@@ -212,9 +254,14 @@ fn submit(state: &mut UiState, cache: &Cache) -> Option<Effect> {
                 }
             }
         }
+        Mode::Select => None,
         Mode::Insert => {
             let channel_id = state.current?;
             if state.input.text().trim().is_empty() && state.attachments.is_empty() {
+                return None;
+            }
+            if state.protection.encrypt && !state.attachments.is_empty() {
+                state.error("files are not encrypted: :detach them, or :encrypt again to undo");
                 return None;
             }
             state.scroll = 0;
@@ -222,8 +269,76 @@ fn submit(state: &mut UiState, cache: &Cache) -> Option<Effect> {
                 channel_id,
                 text: state.input.take(),
                 attachments: std::mem::take(&mut state.attachments),
+                reply_to: state.reply_to.take(),
+                protection: std::mem::take(&mut state.protection),
             })
         }
+    }
+}
+
+/// Enter on the selected message: opens it if it is a PGP message, hides it if it is open.
+fn reveal(state: &mut UiState, cache: &Cache) -> Option<Effect> {
+    let channel_id = state.current?;
+    let id = state.selected?;
+    let message = cache.messages().get(channel_id, id)?;
+    if cord_gpg::armor(&message.content).is_none() {
+        state.info("not a PGP message");
+        return None;
+    }
+    // Also cancels an opening that is still running: its result is dropped.
+    if state.reveals.remove(&id).is_some() {
+        state.info("hidden");
+        return None;
+    }
+    state.reveals.insert(id, Reveal::Pending);
+    state.info("opening… (gpg may ask for your passphrase)");
+    Some(Effect::Reveal {
+        message_id: id,
+        content: message.content.clone(),
+        author: message.author.id,
+    })
+}
+
+/// `s`: starts on the newest message of the channel.
+fn start_select(state: &mut UiState, cache: &Cache) {
+    let Some(channel_id) = state.current else {
+        state.error("open a channel first");
+        return;
+    };
+    let Some(newest) = cache.messages().in_channel(channel_id).last() else {
+        state.error("no message to select");
+        return;
+    };
+    state.selected = Some(newest.id);
+    state.focus = Focus::Messages;
+    state.mode = Mode::Select;
+    state.info("select: j k move, Enter opens a PGP message, r reply, Esc cancels");
+}
+
+/// Moves the cursor over the messages; at the oldest one, asks for older ones.
+fn move_selection(action: Action, state: &mut UiState, cache: &Cache) -> Option<Effect> {
+    let channel_id = state.current?;
+    let ids: Vec<_> = cache
+        .messages()
+        .in_channel(channel_id)
+        .map(|m| m.id)
+        .collect();
+    let last = ids.len().checked_sub(1)?;
+    let at = ids
+        .iter()
+        .position(|id| Some(*id) == state.selected)
+        .unwrap_or(last);
+    let to = match action {
+        Action::Down => (at + 1).min(last),
+        Action::Up => at.saturating_sub(1),
+        Action::Top => 0,
+        _ => last,
+    };
+    state.selected = Some(ids[to]);
+    if to == 0 && action != Action::Down && action != Action::Bottom {
+        fetch_older(state, cache)
+    } else {
+        None
     }
 }
 
@@ -380,6 +495,8 @@ mod tests {
                 channel_id: DM,
                 text: " y".to_owned(),
                 attachments: Vec::new(),
+                reply_to: None,
+                protection: Protection::default(),
             })
         );
         assert!(state.input.is_empty());
@@ -430,6 +547,8 @@ mod tests {
                 channel_id: DM,
                 text: String::new(),
                 attachments: vec![second],
+                reply_to: None,
+                protection: Protection::default(),
             }),
             "files alone are enough"
         );
@@ -505,6 +624,7 @@ mod tests {
             viewport: Viewport {
                 height: 10,
                 max_scroll: 5,
+                ..Viewport::default()
             },
             ..UiState::default()
         };
@@ -527,6 +647,110 @@ mod tests {
         assert_eq!(state.scroll, 0);
     }
 
+    fn with_messages(ids: &[u64]) -> Cache {
+        let mut cache = cache();
+        cache.messages_mut().insert_many(ids.iter().map(|id| {
+            let mut m = message(DM, None, 2, "hello");
+            m.id = Snowflake(*id);
+            m
+        }));
+        cache
+    }
+
+    #[test]
+    fn s_selects_a_message_and_r_makes_the_next_one_answer_it() {
+        let cache = with_messages(&[7, 8, 9]);
+        let mut state = UiState::default();
+        apply(Action::Select, &mut state, &cache);
+        assert_eq!(state.mode, Mode::Normal, "needs a channel");
+        assert!(state.status.is_some());
+
+        state.open(DM);
+        apply(Action::Select, &mut state, &cache);
+        assert_eq!(state.mode, Mode::Select);
+        assert_eq!(state.selected, Some(Snowflake(9)), "starts on the newest");
+
+        apply(Action::Up, &mut state, &cache);
+        assert_eq!(state.selected, Some(Snowflake(8)));
+        apply(Action::Down, &mut state, &cache);
+        apply(Action::Down, &mut state, &cache);
+        assert_eq!(state.selected, Some(Snowflake(9)), "stops at the newest");
+        apply(Action::Top, &mut state, &cache);
+        assert_eq!(state.selected, Some(Snowflake(7)));
+
+        assert_eq!(apply(Action::Reply, &mut state, &cache), None);
+        assert_eq!(state.mode, Mode::Insert);
+        assert_eq!(state.reply_to, Some(Snowflake(7)));
+        assert_eq!(state.selected, None);
+
+        apply(Action::Type('y'), &mut state, &cache);
+        assert_eq!(
+            apply(Action::Submit, &mut state, &cache),
+            Some(Effect::Send {
+                channel_id: DM,
+                text: "y".to_owned(),
+                attachments: Vec::new(),
+                reply_to: Some(Snowflake(7)),
+                protection: Protection::default(),
+            })
+        );
+        assert_eq!(state.reply_to, None, "only the next message answers");
+    }
+
+    #[test]
+    fn selecting_without_messages_complains_and_escape_cancels() {
+        let mut state = UiState::default();
+        state.open(DM);
+        apply(Action::Select, &mut state, &cache());
+        assert_eq!(state.mode, Mode::Normal);
+        assert!(matches!(state.status, Some(crate::state::Status::Error(_))));
+
+        let cache = with_messages(&[7]);
+        apply(Action::Select, &mut state, &cache);
+        apply(Action::Cancel, &mut state, &cache);
+        assert_eq!(
+            (state.mode, state.selected, state.reply_to),
+            (Mode::Normal, None, None)
+        );
+
+        state.reply_to = Some(Snowflake(7));
+        apply(Action::Cancel, &mut state, &cache);
+        assert_eq!(state.reply_to, None, "Esc in normal mode drops the reply");
+        state.reply_to = Some(Snowflake(7));
+        state.mode = Mode::Insert;
+        apply(Action::Cancel, &mut state, &cache);
+        assert_eq!(
+            state.reply_to,
+            Some(Snowflake(7)),
+            "leaving insert keeps it"
+        );
+
+        state.open(GENERAL);
+        assert_eq!(state.reply_to, None, "another channel forgets it");
+    }
+
+    #[test]
+    fn reaching_the_oldest_selected_message_fetches_older_ones() {
+        let cache = with_messages(&[7, 8]);
+        let mut state = UiState::default();
+        state.open(DM);
+        apply(Action::Select, &mut state, &cache);
+        assert_eq!(
+            apply(Action::Up, &mut state, &cache),
+            Some(Effect::FetchOlder {
+                channel_id: DM,
+                before: Some(Snowflake(7))
+            }),
+            "reaching the oldest message asks for older ones"
+        );
+        assert_eq!(state.selected, Some(Snowflake(7)));
+        assert_eq!(
+            apply(Action::Up, &mut state, &cache),
+            None,
+            "already loading"
+        );
+    }
+
     #[test]
     fn any_other_action_cancels_a_pending_g() {
         let cache = cache();
@@ -535,5 +759,99 @@ mod tests {
         assert!(state.pending_g);
         apply(Action::Down, &mut state, &cache);
         assert!(!state.pending_g);
+    }
+
+    fn with_pgp_message() -> Cache {
+        let mut cache = cache();
+        cache.messages_mut().insert_many([
+            {
+                let mut m = message(DM, None, 2, "-----BEGIN PGP MESSAGE-----\n\nhQEMA...");
+                m.id = Snowflake(7);
+                m
+            },
+            {
+                let mut m = message(DM, None, 2, "clear");
+                m.id = Snowflake(8);
+                m
+            },
+        ]);
+        cache
+    }
+
+    #[test]
+    fn enter_opens_a_pgp_message_then_hides_it_again() {
+        let cache = with_pgp_message();
+        let mut state = UiState::default();
+        state.open(DM);
+        apply(Action::Select, &mut state, &cache);
+        apply(Action::Up, &mut state, &cache);
+        assert_eq!(state.selected, Some(Snowflake(7)));
+
+        let effect = apply(Action::Reveal, &mut state, &cache);
+        assert!(
+            matches!(&effect, Some(Effect::Reveal { message_id, author, content })
+                if *message_id == Snowflake(7) && *author == Snowflake(2) && content.starts_with("-----BEGIN PGP")),
+            "{effect:?}"
+        );
+        assert_eq!(state.reveals.get(&Snowflake(7)), Some(&Reveal::Pending));
+
+        // Enter again, before the answer: cancels it.
+        assert_eq!(apply(Action::Reveal, &mut state, &cache), None);
+        assert!(state.reveals.is_empty());
+    }
+
+    #[test]
+    fn enter_on_a_clear_message_does_nothing() {
+        let cache = with_pgp_message();
+        let mut state = UiState::default();
+        state.open(DM);
+        apply(Action::Select, &mut state, &cache);
+        assert_eq!(state.selected, Some(Snowflake(8)));
+        assert_eq!(apply(Action::Reveal, &mut state, &cache), None);
+        assert!(state.reveals.is_empty());
+    }
+
+    #[test]
+    fn leaving_the_channel_forgets_the_clear_text_and_the_protection() {
+        let mut state = UiState::default();
+        state.open(DM);
+        state.reveals.insert(Snowflake(7), Reveal::Pending);
+        state.protection.encrypt = true;
+        state.open(GENERAL);
+        assert!(state.reveals.is_empty());
+        assert!(state.protection.is_none());
+    }
+
+    #[test]
+    fn the_protection_goes_with_the_message_once() {
+        let cache = cache();
+        let mut state = UiState::default();
+        state.open(DM);
+        state.mode = Mode::Insert;
+        state.input.set("hi".to_owned());
+        state.protection = Protection {
+            encrypt: true,
+            sign: true,
+        };
+        let effect = apply(Action::Submit, &mut state, &cache);
+        assert!(
+            matches!(effect, Some(Effect::Send { protection, .. }) if protection.encrypt && protection.sign)
+        );
+        assert!(state.protection.is_none());
+    }
+
+    #[test]
+    fn files_cannot_be_encrypted() {
+        let cache = cache();
+        let mut state = UiState::default();
+        state.open(DM);
+        state.mode = Mode::Insert;
+        state.input.set("hi".to_owned());
+        state.attachments.push(PathBuf::from("/tmp/a.txt"));
+        state.protection.encrypt = true;
+        assert_eq!(apply(Action::Submit, &mut state, &cache), None);
+        assert_eq!(state.input.text(), "hi", "nothing is lost");
+        assert!(state.protection.encrypt);
+        assert!(matches!(state.status, Some(crate::state::Status::Error(_))));
     }
 }

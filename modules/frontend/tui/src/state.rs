@@ -1,9 +1,10 @@
 //! What the user is looking at and typing. Pure data with its transitions; no IO.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::path::PathBuf;
 
 use cord_core::model::{Snowflake, Status as Availability};
+use cord_gpg::{Protection, Revealed};
 
 use crate::complete::Completion;
 
@@ -18,6 +19,8 @@ pub enum Mode {
     Command,
     /// Typing a `/` search.
     Search,
+    /// Selecting a message to act on (reply, …).
+    Select,
 }
 
 /// The panel that navigation keys act on.
@@ -51,6 +54,8 @@ pub struct Viewport {
     pub height: u16,
     /// Lines that can be scrolled up from the bottom.
     pub max_scroll: u16,
+    /// The scroll the frame used, which moves to keep the selected message in view.
+    pub scroll: u16,
 }
 
 /// A text field, possibly on several lines. The cursor is a char index.
@@ -179,6 +184,19 @@ impl LineInput {
     }
 }
 
+/// What opening an armored message gave. Lives in memory only: the clear text must never
+/// reach the disk.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Reveal {
+    /// `gpg` is working on it (it may be waiting for a passphrase).
+    Pending,
+    Shown(Revealed),
+    /// The message opened, but its signature is not good: the text is not shown.
+    BadSignature(String),
+    /// The message could not be opened.
+    Failed(String),
+}
+
 #[derive(Debug, Default)]
 pub struct UiState {
     /// READY received: the cache is filled.
@@ -212,8 +230,16 @@ pub struct UiState {
     pub help_open: bool,
     /// Lines the help panel is scrolled by.
     pub help_scroll: u16,
+    /// The message under the cursor in select mode.
+    pub selected: Option<Snowflake>,
+    /// The message the next one answers.
+    pub reply_to: Option<Snowflake>,
     /// Files sent with the next message.
     pub attachments: Vec<PathBuf>,
+    /// How the next message is signed and encrypted (`:sign`, `:encrypt`).
+    pub protection: Protection,
+    /// The armored messages opened with Enter, by message.
+    pub reveals: HashMap<Snowflake, Reveal>,
     pub status: Option<Status>,
     /// Your own status; unknown until READY.
     pub presence: Option<Availability>,
@@ -242,6 +268,10 @@ impl UiState {
         if self.current != Some(channel_id) {
             self.current = Some(channel_id);
             self.history = History::Idle;
+            self.reply_to = None;
+            self.selected = None;
+            self.protection = Protection::default();
+            self.reveals.clear();
         }
         self.scroll = 0;
         self.focus = Focus::Messages;
@@ -358,6 +388,7 @@ mod tests {
             viewport: Viewport {
                 height: 10,
                 max_scroll: 30,
+                ..Viewport::default()
             },
             ..UiState::default()
         };
