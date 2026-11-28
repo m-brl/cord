@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/*", "modules/behavior/*", "modules/frontend/*"]
+members = ["crates/*", "modules/behavior/*", "modules/notification/*", "modules/frontend/*"]
 
 [workspace.package]
 version = "0.1.0"
@@ -23,6 +23,7 @@ cord-remote-auth = { path = "crates/cord-remote-auth" }
 cord-gpg = { path = "modules/behavior/gpg" }
 cord-markdown = { path = "modules/behavior/markdown" }
 cord-snippets = { path = "modules/behavior/snippets" }
+cord-notify = { path = "modules/notification/desktop" }
 
 # external crates
 async-trait = "0.1.92"

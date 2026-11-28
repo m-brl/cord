@@ -44,6 +44,12 @@ impl App {
         }
     }
 
+    /// Sends a desktop notification for the messages the policy lets through.
+    pub fn with_notifier(mut self, notifier: Arc<dyn cord_notify::Notifier>) -> Self {
+        self.state.notifier = Some(notifier);
+        self
+    }
+
     /// Gives the snippets Tab completes while writing.
     pub fn with_snippets(mut self, snippets: SnippetSet) -> Self {
         self.state.snippets = snippets;

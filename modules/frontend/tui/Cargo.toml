@@ -15,6 +15,7 @@ path = "src/main.rs"
 cord-core.workspace = true
 cord-gpg.workspace = true
 cord-markdown.workspace = true
+cord-notify.workspace = true
 cord-snippets.workspace = true
 crossterm.workspace = true
 futures-util.workspace = true

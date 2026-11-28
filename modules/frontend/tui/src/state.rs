@@ -254,6 +254,10 @@ pub struct UiState {
     pub completion: Option<Completion>,
     /// The user's snippets, for completing `;name` while writing.
     pub snippets: SnippetSet,
+    /// Which messages from other channels are announced (status line and desktop).
+    pub notify_policy: cord_notify::Policy,
+    /// Where desktop notifications go; none, none are sent.
+    pub notifier: Option<std::sync::Arc<dyn cord_notify::Notifier>>,
     /// The members of the open channel are shown in the top right corner (`M`).
     pub members_open: bool,
     /// The member under the cursor of the members window, counted among the members only

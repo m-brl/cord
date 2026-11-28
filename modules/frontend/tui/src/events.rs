@@ -6,7 +6,8 @@ use std::process::ExitCode;
 use cord_core::ClientEvent;
 use cord_core::cache::Cache;
 use cord_core::gateway::CloseAction;
-use cord_core::model::{Event, Message, Status};
+use cord_core::model::{Event, Status};
+use cord_notify::Notification;
 use tokio::sync::broadcast::error::RecvError;
 
 use crate::format;
@@ -113,29 +114,21 @@ fn dispatch(event: &Event, state: &mut UiState, cache: &Cache) {
             }
         }
         Event::MessageCreate(message)
-            if state.current != Some(message.channel_id) && concerns_me(cache, message) =>
+            if state.notify_policy.wants(cache, message, state.current) =>
         {
-            state.info(format!(
-                "[{}] {}",
-                format::channel_label(cache, message.channel_id),
-                format::message_preview(cache, message)
-            ));
+            let title = format::channel_label(cache, message.channel_id);
+            let body = format::message_preview(cache, message);
+            state.info(format!("[{title}] {body}"));
+            if let Some(notifier) = state.notifier.clone() {
+                tokio::spawn(async move {
+                    if let Err(error) = notifier.notify(&Notification { title, body }).await {
+                        tracing::warn!(%error, "desktop notification failed");
+                    }
+                });
+            }
         }
         _ => {}
     }
-}
-
-/// Messages from other channels worth interrupting for: DMs and mentions.
-fn concerns_me(cache: &Cache, message: &Message) -> bool {
-    let Some(me) = cache.users().current_user_id() else {
-        return false;
-    };
-    if message.author.id == me {
-        return false;
-    }
-    message.guild_id.is_none()
-        || message.mention_everyone
-        || message.mentions.iter().any(|user| user.id == me)
 }
 
 /// The text of the custom status among `activities` (the one of type 4).
@@ -154,6 +147,7 @@ mod tests {
     use super::*;
     use crate::state::Status;
     use crate::test_support::{DM, GENERAL, GUILD, ME, cache, message};
+    use cord_core::model::Message;
 
     fn create(message: Message) -> Result<ClientEvent, RecvError> {
         Ok(ClientEvent::Dispatch(Arc::new(Event::MessageCreate(

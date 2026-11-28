@@ -42,6 +42,7 @@ use std::process::ExitCode;
 use std::sync::Arc;
 
 use cord_core::ClientBuilder;
+use cord_notify::DesktopNotifier;
 use cord_snippets::{SnippetSet, SnippetsBehavior};
 
 use crate::app::App;
@@ -114,7 +115,9 @@ async fn main() -> ExitCode {
         }
     };
 
-    let mut app = App::new(client, events, gpg).with_snippets(snippets);
+    let mut app = App::new(client, events, gpg)
+        .with_snippets(snippets)
+        .with_notifier(Arc::new(DesktopNotifier::new("cord")));
     let mut terminal = ratatui::init();
     // Pastes arrive as one event, not as typed keys: an empty one means an image.
     let _ = crossterm::execute!(std::io::stdout(), crossterm::event::EnableBracketedPaste);
