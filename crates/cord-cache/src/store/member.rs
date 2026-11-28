@@ -130,6 +130,11 @@ impl ApplyEvent for MemberStore {
                     self.upsert(guild_id, member, Some(t.user_id));
                 }
             }
+            Event::VoiceStateUpdate(v) => {
+                if let (Some(guild_id), Some(member)) = (v.guild_id, &v.member) {
+                    self.upsert(guild_id, member, Some(v.user_id));
+                }
+            }
             _ => {}
         }
     }

@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::serde_util::null_as_default;
-use crate::{Channel, Member, Role, Snowflake};
+use crate::{Channel, Member, Role, Snowflake, VoiceState};
 
 /// A guild (server).
 ///
@@ -21,6 +21,8 @@ pub struct Guild {
     pub threads: Vec<Channel>,
     pub roles: Vec<Role>,
     pub members: Vec<Member>,
+    /// Who is connected to a voice channel, with `guild_id` filled in.
+    pub voice_states: Vec<VoiceState>,
 }
 
 #[derive(Deserialize)]
@@ -46,6 +48,8 @@ struct RawGuild {
     roles: Vec<Role>,
     #[serde(default, deserialize_with = "null_as_default")]
     members: Vec<Member>,
+    #[serde(default, deserialize_with = "null_as_default")]
+    voice_states: Vec<VoiceState>,
 }
 
 #[derive(Deserialize, Default)]
@@ -79,6 +83,14 @@ impl From<RawGuild> for Guild {
             threads: with_guild_id(raw.threads),
             roles: raw.roles,
             members: raw.members,
+            voice_states: raw
+                .voice_states
+                .into_iter()
+                .map(|mut state| {
+                    state.guild_id.get_or_insert(id);
+                    state
+                })
+                .collect(),
         }
     }
 }
@@ -106,6 +118,15 @@ mod tests {
             serde_json::from_str(r#"{"id":"10","name":"Flat","channels":null}"#).unwrap();
         assert_eq!(guild.name, "Flat");
         assert!(guild.channels.is_empty());
+    }
+
+    #[test]
+    fn voice_states_get_the_guild_they_are_in() {
+        let guild: Guild = serde_json::from_str(
+            r#"{"id":"10","voice_states":[{"user_id":"7","channel_id":"13"}]}"#,
+        )
+        .unwrap();
+        assert_eq!(guild.voice_states[0].guild_id, Some(Snowflake(10)));
     }
 
     #[test]

@@ -1,0 +1,19 @@
+[package]
+name = "cord-snippets"
+description = "Behavioral module: text snippets (;shrug) expanded in outgoing messages"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+cord-behavior.workspace = true
+async-trait.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+cord-model.workspace = true
+tokio.workspace = true
+
+[lints]
+workspace = true

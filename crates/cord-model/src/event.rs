@@ -10,7 +10,7 @@ use crate::read_state::deserialize_read_states;
 use crate::serde_util::null_as_default;
 use crate::{
     Channel, Guild, GuildMemberListUpdate, Member, Message, PartialMessage, Presence,
-    ReadStateEntry, Snowflake, User, channel::ThreadMember,
+    ReadStateEntry, Snowflake, User, VoiceState, channel::ThreadMember,
 };
 
 /// A dispatch event received from the gateway.
@@ -47,6 +47,8 @@ pub enum Event {
 
     TypingStart(TypingStart),
     PresenceUpdate(Box<Presence>),
+    /// A user joined, left, moved between or changed their setup in a voice channel.
+    VoiceStateUpdate(Box<VoiceState>),
 
     /// Any dispatch not modelled above, or one that failed to decode.
     Unknown {
@@ -84,6 +86,7 @@ impl Event {
             Self::MessageAck(_) => "MESSAGE_ACK",
             Self::TypingStart(_) => "TYPING_START",
             Self::PresenceUpdate(_) => "PRESENCE_UPDATE",
+            Self::VoiceStateUpdate(_) => "VOICE_STATE_UPDATE",
             Self::Unknown { name, .. } => name,
         }
     }

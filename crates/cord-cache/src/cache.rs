@@ -2,7 +2,7 @@ use cord_model::{Event, Snowflake};
 
 use crate::{
     ApplyEvent, ChannelStore, GuildStore, MemberListStore, MemberStore, MessageStore,
-    PresenceStore, ReadStateStore, UserStore,
+    PresenceStore, ReadStateStore, UserStore, VoiceStateStore,
 };
 
 /// All stores. Dispatches events to each and answers cross-store queries.
@@ -16,6 +16,7 @@ pub struct Cache {
     messages: MessageStore,
     read_states: ReadStateStore,
     presences: PresenceStore,
+    voice_states: VoiceStateStore,
 }
 
 impl Cache {
@@ -73,6 +74,10 @@ impl Cache {
         &self.presences
     }
 
+    pub fn voice_states(&self) -> &VoiceStateStore {
+        &self.voice_states
+    }
+
     /// Whether the channel has messages newer than the user's read position.
     pub fn is_unread(&self, channel_id: Snowflake) -> bool {
         let Some(last) = self
@@ -106,5 +111,6 @@ impl ApplyEvent for Cache {
         self.messages.apply(event);
         self.read_states.apply(event);
         self.presences.apply(event);
+        self.voice_states.apply(event);
     }
 }

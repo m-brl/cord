@@ -1,0 +1,10 @@
+[package]
+name = "cord-markdown"
+description = "Behavioral module: Discord-flavoured markdown, parsed into an AST frontends can render"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true

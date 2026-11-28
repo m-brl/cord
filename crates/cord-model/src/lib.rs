@@ -15,6 +15,7 @@ pub mod role;
 mod serde_util;
 pub mod snowflake;
 pub mod user;
+pub mod voice;
 
 pub use channel::{Channel, ChannelType, PermissionOverwrite, ThreadMember};
 pub use event::{Event, Ready, ReadySupplemental};
@@ -29,3 +30,4 @@ pub use read_state::ReadStateEntry;
 pub use role::Role;
 pub use snowflake::Snowflake;
 pub use user::User;
+pub use voice::VoiceState;

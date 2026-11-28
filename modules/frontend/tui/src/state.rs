@@ -6,6 +6,8 @@ use std::path::PathBuf;
 use cord_core::model::{Snowflake, Status as Availability};
 use cord_gpg::{Protection, Revealed};
 
+use cord_snippets::SnippetSet;
+
 use crate::complete::Completion;
 
 /// Vim-style modes.
@@ -238,6 +240,8 @@ pub struct UiState {
     pub search_selected: usize,
     /// Tab completion of the command line, while it goes on.
     pub completion: Option<Completion>,
+    /// The user's snippets, for completing `;name` while writing.
+    pub snippets: SnippetSet,
     /// The members of the open channel are shown in the top right corner (`M`).
     pub members_open: bool,
     /// The member under the cursor of the members window, counted among the members only

@@ -57,11 +57,7 @@ pub fn status_color(status: Status) -> Color {
 ///
 /// Returns the badge/placeholder spans put before the text, and the lines of the text
 /// (empty for a warning, whose words are in the spans).
-fn pgp_body(
-    kind: Armor,
-    reveal: Option<&Reveal>,
-    author: &str,
-) -> (Vec<Span<'static>>, Vec<String>) {
+fn pgp_body(kind: Armor, reveal: Option<&Reveal>, author: &str) -> (Vec<Span<'static>>, String) {
     let dim = Style::new().fg(Color::DarkGray);
     let good = Style::new().fg(Color::Green).add_modifier(Modifier::BOLD);
     let warn = Style::new().fg(Color::Yellow).add_modifier(Modifier::BOLD);
@@ -73,19 +69,19 @@ fn pgp_body(
                 Armor::Encrypted => "🔒 encrypted message — select it (s), then Enter to read",
                 Armor::Signed => "🔏 signed message — select it (s), then Enter to verify",
             };
-            (vec![Span::styled(what, dim)], Vec::new())
+            (vec![Span::styled(what, dim)], String::new())
         }
-        Some(Reveal::Pending) => (vec![Span::styled("… opening", dim)], Vec::new()),
+        Some(Reveal::Pending) => (vec![Span::styled("… opening", dim)], String::new()),
         Some(Reveal::Failed(why)) => (
             vec![Span::styled(format!("✘ cannot open: {why}"), bad)],
-            Vec::new(),
+            String::new(),
         ),
         Some(Reveal::BadSignature(why)) => (
             vec![Span::styled(
                 format!("✘ BAD SIGNATURE — message not shown ({why})"),
                 bad,
             )],
-            Vec::new(),
+            String::new(),
         ),
         Some(Reveal::Shown(revealed)) => {
             let spans = match &revealed.authorship {
@@ -107,13 +103,7 @@ fn pgp_body(
                 ),
                 Authorship::Unsigned => vec![Span::styled("(not signed) ", dim)],
             };
-            let text = revealed
-                .text
-                .trim_end()
-                .lines()
-                .map(str::to_owned)
-                .collect();
-            (spans, text)
+            (spans, revealed.text.trim_end().to_owned())
         }
     }
 }
@@ -130,28 +120,28 @@ pub fn message_lines(
     let color = AUTHOR_COLORS[(message.author.id.0 % AUTHOR_COLORS.len() as u64) as usize];
     let dim = Style::new().fg(Color::DarkGray);
 
-    let (lead, text): (Vec<Span<'static>>, Vec<String>) = match armor(&message.content) {
+    let (lead, text) = match armor(&message.content) {
         Some(kind) => pgp_body(kind, reveal, &author),
         None => (
             Vec::new(),
-            crate::mentions::incoming(cache, message, &message.content)
-                .lines()
-                .map(str::to_owned)
-                .collect(),
+            crate::mentions::incoming(cache, message, &message.content),
         ),
     };
-    let mut text = text.into_iter();
+    let mut body = crate::markdown::lines(&cord_markdown::parse(&text)).into_iter();
     let mut first = vec![
         Span::styled(format!("{} ", time(&message.timestamp)), dim),
         Span::styled(author, Style::new().fg(color).add_modifier(Modifier::BOLD)),
         Span::raw(": "),
     ];
     first.extend(lead);
-    first.push(Span::raw(text.next().unwrap_or_default()));
-    let mut lines: Vec<Vec<Span<'static>>> = Vec::new();
-    for rest in text {
-        lines.push(vec![Span::raw(format!("{:TIME_WIDTH$}{rest}", ""))]);
-    }
+    first.extend(body.next().unwrap_or_default());
+    let mut lines: Vec<Vec<Span<'static>>> = body
+        .map(|line| {
+            let mut indented = vec![Span::raw(" ".repeat(TIME_WIDTH))];
+            indented.extend(line);
+            indented
+        })
+        .collect();
     let last = lines.last_mut().unwrap_or(&mut first);
     for attachment in &message.attachments {
         last.push(Span::styled(
@@ -661,6 +651,26 @@ mod tests {
             lines.iter().map(text).collect::<Vec<_>>(),
             ["12:34 Friend: one", "      two (edited)"]
         );
+    }
+
+    #[test]
+    fn markdown_is_rendered_not_shown() {
+        let msg = message(DM, None, 2, "**hi** ||secret||\n> quoted");
+        let lines: Vec<_> = message_lines(&cache(), &msg, None)
+            .iter()
+            .map(text)
+            .collect();
+        assert_eq!(lines, ["12:34 Friend: hi ██████", "      ▎ quoted"]);
+    }
+
+    #[test]
+    fn a_revealed_pgp_message_is_rendered_too() {
+        let reveal = Reveal::Shown(cord_gpg::Revealed {
+            text: "*one*\ntwo".to_owned(),
+            authorship: cord_gpg::Authorship::Unsigned,
+        });
+        let lines = rendered(Some(&reveal));
+        assert_eq!(lines, ["12:34 Friend: (not signed) one", "      two"]);
     }
 
     #[test]

@@ -76,6 +76,11 @@ impl ApplyEvent for UserStore {
                     self.upsert(user);
                 }
             }
+            Event::VoiceStateUpdate(v) => {
+                if let Some(user) = v.member.as_ref().and_then(|m| m.user.as_ref()) {
+                    self.upsert(user);
+                }
+            }
             _ => {}
         }
     }

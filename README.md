@@ -10,6 +10,9 @@ A Discord **user-client** (not a bot) written in Rust: a small set of libraries 
 - **Terminal UI** (`cord-tui`): vim-style modal interface (normal / insert / select / search modes) with a server and DM sidebar, message view, member list, replies, file attachments (including pasting a file or image from the clipboard), status and custom status, pinned servers, and a built-in help panel (`?`).
 - **Command line** (`cord-cli`): non-interactive, one command per invocation. Currently `count` loads new messages and prints the number of unread ones.
 - **QR-code login**: with no stored token, the frontends start the remote-auth flow and show a QR code to scan with the Discord mobile app.
+- **Discord markdown**: bold, italic, underline, strikethrough, inline code, code blocks, quotes and spoilers (hidden as `█`) are rendered, not shown as raw markers.
+- **Snippets**: `;shrug` in a message expands to text you defined (see below), and Tab completes the name while you write.
+- **Voice channels (read-only)**: the sidebar lists the voice and stage channels of a server with who is connected to each, and whether they are muted, deafened or sharing their screen. `cord` does not join voice or carry any audio.
 - **Local message cache**: recent messages are persisted in SQLite so they survive restarts.
 - **Optional behaviors**: message transformers that plug in without touching the core. The first one is OpenPGP encryption and signing of 1:1 DMs (see below).
 
@@ -24,6 +27,22 @@ The `cord-gpg` module encrypts and signs messages with OpenPGP by shelling out t
 | `:encrypt` | encrypt the next message for the DM or group's members and you (again to undo) |
 
 Incoming PGP messages are shown as-is; select one (`s`) and press `Enter` to decrypt and verify it.
+
+### Snippets
+
+The `cord-snippets` module expands `;name` in the messages you send. Define them in `$XDG_CONFIG_HOME/cord/snippets` (or `~/.config/cord/snippets`), one per line:
+
+```text
+# name = expansion
+shrug = ¯\_(ツ)_/¯
+sig   = Best regards,\nMathieu
+hello = Hello {1}, it is {time} UTC!
+```
+
+- In an expansion, `\n` is a line feed and `\\` a backslash. `{1}` to `{9}` are the arguments of `;hello(Bob)`; `{date}`, `{time}`, `{datetime}` (UTC) and `{now}` (a Discord timestamp, shown in each reader's time zone) are filled in when the message is sent. `{{` and `}}` are literal braces.
+- A trigger is a `;` that starts a word. Unknown names, code and `\;` are left alone, and an expansion is not expanded again.
+- Tab completes the name (`;sh` then Tab), and lists the choices with what they expand to.
+- A missing file means no snippets; a line that cannot be read stops the TUI at startup, with its line number, rather than sending `;name` as is.
 
 ## Getting started
 
@@ -71,6 +90,8 @@ The project is a Cargo workspace. Lower layers never depend on higher ones.
 On top of the core:
 
 - `modules/behavior/gpg` (`cord-gpg`): OpenPGP behavior described above.
+- `modules/behavior/snippets` (`cord-snippets`): `;name` snippet expansion in outgoing messages.
+- `modules/behavior/markdown` (`cord-markdown`): a pure parser for Discord's markdown dialect (`__underline__`, `||spoiler||`, `>>>` quotes…) into an AST that frontends render.
 - `modules/frontend/tui` (`cord-tui`): the ratatui/crossterm interface.
 - `modules/frontend/cli` (`cord-cli`): the one-shot command-line frontend.
 

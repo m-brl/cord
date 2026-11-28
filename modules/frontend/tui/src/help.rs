@@ -77,6 +77,10 @@ pub fn sections() -> Vec<Section> {
                     "@name Tab",
                     "complete a mention (pings them); Tab again cycles",
                 ),
+                (
+                    ";name Tab",
+                    "complete a snippet (expanded when sent); Tab again cycles",
+                ),
                 ("Ctrl-v", "paste; copied files or an image are attached"),
                 ("Esc", "back to normal mode"),
             ]),

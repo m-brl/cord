@@ -4,6 +4,7 @@ use std::io;
 use std::sync::Arc;
 
 use cord_core::{Client, ClientEvent};
+use cord_snippets::SnippetSet;
 use crossterm::event::{Event as TermEvent, EventStream, KeyEventKind};
 use futures_util::StreamExt;
 use ratatui::DefaultTerminal;
@@ -40,6 +41,12 @@ impl App {
             state,
             tasks: JoinSet::new(),
         }
+    }
+
+    /// Gives the snippets Tab completes while writing.
+    pub fn with_snippets(mut self, snippets: SnippetSet) -> Self {
+        self.state.snippets = snippets;
+        self
     }
 
     /// Runs until the user quits or the session ends.

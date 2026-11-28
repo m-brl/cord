@@ -25,10 +25,12 @@ mod gpg;
 mod help;
 mod keymap;
 mod logging;
+mod markdown;
 mod members;
 mod mentions;
 mod search;
 mod sidebar;
+mod snippets;
 mod state;
 mod tasks;
 #[cfg(test)]
@@ -36,14 +38,25 @@ mod test_support;
 mod ui;
 
 use std::process::ExitCode;
+use std::sync::Arc;
 
 use cord_core::ClientBuilder;
+use cord_snippets::{SnippetSet, SnippetsBehavior};
 
 use crate::app::App;
 use crate::gpg::Gpg;
 
 /// Kept in memory per channel: how far back the history can be scrolled.
 const MESSAGE_CAPACITY: usize = 1000;
+
+/// The user's snippets: none without a file, and an error that names the file and line
+/// when it cannot be used.
+fn load_snippets() -> Result<SnippetSet, String> {
+    let Some(path) = SnippetSet::default_path() else {
+        return Ok(SnippetSet::default());
+    };
+    SnippetSet::load(&path).map_err(|error| format!("{}: {error}", path.display()))
+}
 
 #[tokio::main]
 async fn main() -> ExitCode {
@@ -74,11 +87,21 @@ async fn main() -> ExitCode {
         return ExitCode::FAILURE;
     }
 
+    // A snippet file that cannot be read would leave `;name` unexpanded in what gets sent.
+    let snippets = match load_snippets() {
+        Ok(snippets) => snippets,
+        Err(message) => {
+            eprintln!("error: snippets: {message}");
+            return ExitCode::FAILURE;
+        }
+    };
+
     // Behavioral modules are registered here. GPG is not one of them: it only acts when
     // asked (`:sign`, `:encrypt`, Enter on a message), see `tasks`.
     let builder = ClientBuilder::new()
         .state_db(state)
-        .message_capacity(MESSAGE_CAPACITY);
+        .message_capacity(MESSAGE_CAPACITY)
+        .behavior(Arc::new(SnippetsBehavior::new(snippets.clone())));
 
     let (client, events) = match builder.connect().await {
         Ok(connected) => connected,
@@ -88,7 +111,7 @@ async fn main() -> ExitCode {
         }
     };
 
-    let mut app = App::new(client, events, gpg);
+    let mut app = App::new(client, events, gpg).with_snippets(snippets);
     let mut terminal = ratatui::init();
     // Pastes arrive as one event, not as typed keys: an empty one means an image.
     let _ = crossterm::execute!(std::io::stdout(), crossterm::event::EnableBracketedPaste);

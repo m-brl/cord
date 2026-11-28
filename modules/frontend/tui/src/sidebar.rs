@@ -39,6 +39,17 @@ pub enum Entry {
     },
     /// A forum channel (not selectable: its posts are the [`Entry::Thread`]s below it).
     Forum(String),
+    /// A voice or stage channel (not selectable: voice is only shown, the people connected
+    /// to it are the [`Entry::VoiceUser`]s below it).
+    Voice { name: String, stage: bool },
+    /// Someone connected to the voice channel listed above.
+    VoiceUser {
+        name: String,
+        muted: bool,
+        deafened: bool,
+        /// Sharing their screen or their camera.
+        live: bool,
+    },
     /// A thread, e.g. a post of the forum listed above it.
     Thread {
         id: Snowflake,
@@ -49,13 +60,20 @@ pub enum Entry {
 
 impl Entry {
     pub fn selectable(&self) -> bool {
-        !matches!(self, Self::Header(_) | Self::Category(_) | Self::Forum(_))
+        !matches!(
+            self,
+            Self::Header(_)
+                | Self::Category(_)
+                | Self::Forum(_)
+                | Self::Voice { .. }
+                | Self::VoiceUser { .. }
+        )
     }
 }
 
 /// Starred conversations first, then the other private channels, then the other guilds;
-/// expanded guilds show their chat channels, those outside of a category first, then each
-/// category in order.
+/// expanded guilds show their chat and voice channels, those outside of a category first,
+/// then each category in order. The people connected to a voice channel are listed under it.
 pub fn entries(cache: &Cache, expanded: &BTreeSet<Snowflake>, starred: &[Snowflake]) -> Vec<Entry> {
     let mut out = Vec::new();
 
@@ -135,6 +153,14 @@ fn push_channels(cache: &Cache, channels: &[&Channel], out: &mut Vec<Entry>) {
     let name = |c: &Channel| c.name.clone().unwrap_or_else(|| c.id.to_string());
     // Pushes a channel followed by its listed threads, most recent first.
     let push = |c: &Channel, out: &mut Vec<Entry>| {
+        if is_voice(c.kind) {
+            out.push(Entry::Voice {
+                name: name(c),
+                stage: c.kind == ChannelType::GuildStageVoice,
+            });
+            out.extend(voice_users(cache, c));
+            return;
+        }
         if is_forum(c.kind) {
             out.push(Entry::Forum(name(c)));
         } else {
@@ -163,14 +189,14 @@ fn push_channels(cache: &Cache, channels: &[&Channel], out: &mut Vec<Entry>) {
 
     for c in channels
         .iter()
-        .filter(|c| is_listed(c.kind) && !in_category(c))
+        .filter(|c| is_shown(c.kind) && !in_category(c))
     {
         push(c, out);
     }
     for category in &categories {
         let children: Vec<_> = channels
             .iter()
-            .filter(|c| is_listed(c.kind) && c.parent_id == Some(category.id))
+            .filter(|c| is_shown(c.kind) && c.parent_id == Some(category.id))
             .collect();
         if children.is_empty() {
             continue;
@@ -184,7 +210,42 @@ fn push_channels(cache: &Cache, channels: &[&Channel], out: &mut Vec<Entry>) {
     }
 }
 
-/// Chat channels and forums; voice channels are left out (threads hang off their parent).
+/// What the tree shows of a guild: the listed channels, and the voice ones.
+fn is_shown(kind: ChannelType) -> bool {
+    is_listed(kind) || is_voice(kind)
+}
+
+fn is_voice(kind: ChannelType) -> bool {
+    matches!(kind, ChannelType::GuildVoice | ChannelType::GuildStageVoice)
+}
+
+/// The people connected to a voice channel, by name.
+fn voice_users(cache: &Cache, channel: &Channel) -> Vec<Entry> {
+    let mut users: Vec<_> = cache
+        .voice_states()
+        .in_channel(channel.id)
+        .into_iter()
+        .map(|state| {
+            let name = cache
+                .display_name(channel.guild_id, state.user_id)
+                .map_or_else(|| state.user_id.to_string(), str::to_owned);
+            Entry::VoiceUser {
+                name,
+                muted: state.is_muted(),
+                deafened: state.is_deafened(),
+                live: state.self_stream || state.self_video,
+            }
+        })
+        .collect();
+    users.sort_by_cached_key(|user| match user {
+        Entry::VoiceUser { name, .. } => name.to_lowercase(),
+        _ => String::new(),
+    });
+    users
+}
+
+/// Chat channels and forums: the ones that have messages to read and unread markers
+/// (threads hang off their parent).
 fn is_listed(kind: ChannelType) -> bool {
     matches!(
         kind,
@@ -285,6 +346,10 @@ pub fn last(entries: &[Entry]) -> Option<usize> {
 
 #[cfg(test)]
 mod tests {
+    use cord_core::cache::ApplyEvent;
+    use cord_core::model::Event;
+    use serde_json::json;
+
     use super::*;
     use crate::test_support::{DM, GENERAL, GUILD, JOINED, POST, RANDOM, VOICE, cache};
 
@@ -335,8 +400,73 @@ mod tests {
             !entries
                 .iter()
                 .any(|e| matches!(e, Entry::Channel { id, .. } if *id == VOICE)),
-            "the voice channel is left out"
+            "a voice channel cannot be opened as a chat"
         );
+    }
+
+    #[test]
+    fn voice_channels_are_shown_with_who_is_connected() {
+        let mut cache = cache();
+        let join = |user: u64, extra: serde_json::Value| {
+            let mut state =
+                json!({"user_id": user.to_string(), "guild_id": "10", "channel_id": "13"});
+            state
+                .as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            Event::VoiceStateUpdate(Box::new(serde_json::from_value(state).unwrap()))
+        };
+        cache.apply(&join(2, json!({"self_mute": true})));
+        cache.apply(&join(1, json!({"self_deaf": true, "self_stream": true})));
+
+        let entries = entries(&cache, &BTreeSet::from([GUILD]), &[]);
+        let at = entries
+            .iter()
+            .position(|e| matches!(e, Entry::Voice { .. }))
+            .expect("the voice channel is listed");
+        assert_eq!(
+            entries[at..],
+            [
+                Entry::Voice {
+                    name: "Voice".to_owned(),
+                    stage: false,
+                },
+                // Sorted by name: "Friend" before "MeNick".
+                Entry::VoiceUser {
+                    name: "Friend".to_owned(),
+                    muted: true,
+                    deafened: false,
+                    live: false,
+                },
+                Entry::VoiceUser {
+                    name: "MeNick".to_owned(),
+                    muted: false,
+                    deafened: true,
+                    live: true,
+                },
+                Entry::Forum("help".to_owned()),
+                Entry::Thread {
+                    id: POST,
+                    name: "my question".to_owned(),
+                    marker: Marker::Unread,
+                },
+            ]
+        );
+        assert!(
+            entries[at..at + 3].iter().all(|e| !e.selectable()),
+            "voice is only shown, the cursor goes over it"
+        );
+    }
+
+    #[test]
+    fn a_collapsed_guild_hides_its_voice_channels() {
+        let mut cache = cache();
+        cache.apply(&Event::VoiceStateUpdate(Box::new(
+            serde_json::from_value(json!({"user_id": "2", "guild_id": "10", "channel_id": "13"}))
+                .unwrap(),
+        )));
+        let entries = entries(&cache, &BTreeSet::new(), &[]);
+        assert!(entries.iter().all(|e| !matches!(e, Entry::Voice { .. })));
     }
 
     #[test]
@@ -362,7 +492,7 @@ mod tests {
     fn forum_lists_its_threads() {
         let entries = entries(&cache(), &BTreeSet::from([GUILD]), &[]);
         assert_eq!(
-            entries[7..],
+            entries[8..],
             [
                 Entry::Forum("help".to_owned()),
                 Entry::Thread {
@@ -372,8 +502,8 @@ mod tests {
                 },
             ],
         );
-        assert!(!entries[7].selectable());
-        assert!(entries[8].selectable());
+        assert!(!entries[8].selectable());
+        assert!(entries[9].selectable());
     }
 
     #[test]
@@ -399,9 +529,9 @@ mod tests {
         assert_eq!(next(&entries, 1), Some(3), "over the Servers header");
         assert_eq!(previous(&entries, 3), Some(1));
         assert_eq!(previous(&entries, 1), Some(1));
-        assert_eq!(last(&entries), Some(8));
-        assert_eq!(next(&entries, 8), Some(8));
-        assert_eq!(clamp(&entries, 99), Some(8));
+        assert_eq!(last(&entries), Some(9));
+        assert_eq!(next(&entries, 9), Some(9));
+        assert_eq!(clamp(&entries, 99), Some(9));
         assert_eq!(clamp(&[], 0), None);
     }
 }

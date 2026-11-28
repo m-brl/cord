@@ -21,6 +21,8 @@ cord-state = { path = "crates/cord-state" }
 cord-core = { path = "crates/cord-core" }
 cord-remote-auth = { path = "crates/cord-remote-auth" }
 cord-gpg = { path = "modules/behavior/gpg" }
+cord-markdown = { path = "modules/behavior/markdown" }
+cord-snippets = { path = "modules/behavior/snippets" }
 
 # external crates
 async-trait = "0.1.92"

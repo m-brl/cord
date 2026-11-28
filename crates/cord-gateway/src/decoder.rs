@@ -39,6 +39,7 @@ pub fn decode(name: &str, raw: Box<RawValue>) -> Event {
         "MESSAGE_ACK" => parse(&raw).map(Event::MessageAck),
         "TYPING_START" => parse(&raw).map(Event::TypingStart),
         "PRESENCE_UPDATE" => parse(&raw).map(Event::PresenceUpdate),
+        "VOICE_STATE_UPDATE" => parse(&raw).map(Event::VoiceStateUpdate),
         _ => {
             return Event::Unknown {
                 name: name.to_owned(),
@@ -68,6 +69,15 @@ mod tests {
     fn decodes_known_event() {
         let event = decode("MESSAGE_DELETE", raw(r#"{"id":"1","channel_id":"2"}"#));
         assert!(matches!(event, Event::MessageDelete(d) if d.id.get() == 1));
+    }
+
+    #[test]
+    fn decodes_a_voice_state_update() {
+        let event = decode(
+            "VOICE_STATE_UPDATE",
+            raw(r#"{"user_id":"7","guild_id":"10","channel_id":null}"#),
+        );
+        assert!(matches!(event, Event::VoiceStateUpdate(s) if s.user_id.get() == 7));
     }
 
     #[test]

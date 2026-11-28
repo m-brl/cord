@@ -20,6 +20,11 @@ nix develop -c cargo run -p cord-cli -- <command>      # one command per invocat
 
 Workspace lints: `unsafe_code = "forbid"`, `missing_debug_implementations = "warn"`, clippy `all` warn. Dependencies are declared once in the root `Cargo.toml` (`[workspace.dependencies]`) and used as `foo.workspace = true`.
 
+## Conventions
+
+- **No hardcoding.** Never special-case a particular input, string, pattern, ID or value to make one example work (a literal emoticon, a user name, a channel ID, an expected output…). Find the general rule that produces the right result, and put what is really configurable in a parameter or a config file. If a fix only works for the example that exposed the bug, it is the wrong fix.
+- **A backslash is text.** In message content `\` is shown as typed, never swallowed as an escape; the markdown parser only uses it to keep the punctuation right after it from being a mark.
+
 ## Architecture
 
 A Discord **user-client** (not bot) library split into small crates, with frontends and optional behaviors on top. Workspace members: `crates/*` (libraries), `modules/behavior/*`, `modules/frontend/*`.

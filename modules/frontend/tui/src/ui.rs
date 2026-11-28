@@ -128,6 +128,16 @@ fn sidebar_item<'a>(entry: &'a Entry, state: &UiState) -> ListItem<'a> {
         Entry::Forum(name) => {
             Line::styled(format!("   ▤ {name}"), Style::new().fg(Color::DarkGray))
         }
+        Entry::Voice { name, stage } => Line::styled(
+            format!("   {} {name}", if *stage { "◈" } else { "♪" }),
+            Style::new().fg(Color::DarkGray),
+        ),
+        Entry::VoiceUser {
+            name,
+            muted,
+            deafened,
+            live,
+        } => voice_user(name, *muted, *deafened, *live),
         Entry::Thread { id, name, marker } => {
             named("     ↳ ", name, *marker, state.current == Some(*id))
         }
@@ -143,6 +153,23 @@ fn sidebar_item<'a>(entry: &'a Entry, state: &UiState) -> ListItem<'a> {
         } => named(if *expanded { "▾ " } else { "▸ " }, name, *marker, false),
     };
     ListItem::new(line)
+}
+
+/// Someone connected to a voice channel, with what is off: `deaf` says more than `muted`.
+fn voice_user(name: &str, muted: bool, deafened: bool, live: bool) -> Line<'_> {
+    let dim = Style::new().fg(Color::DarkGray);
+    let mut spans = vec![Span::raw(format!("     └ {name}"))];
+    let tags = [
+        (deafened, "deaf"),
+        (muted && !deafened, "muted"),
+        (live, "live"),
+    ];
+    for (on, tag) in tags {
+        if on {
+            spans.push(Span::styled(format!(" [{tag}]"), dim));
+        }
+    }
+    Line::from(spans)
 }
 
 /// `prefix name` with its unread marker; the open channel is highlighted.

@@ -9,7 +9,7 @@ use cord_gpg::{Fingerprint, Protection};
 use crate::search::{self, Target};
 use crate::sidebar::{self, Entry};
 use crate::state::{Focus, History, Mode, Reveal, Subject, UiState};
-use crate::{commands, complete, help, members, mentions};
+use crate::{commands, complete, help, members, mentions, snippets};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Action {
@@ -209,11 +209,19 @@ pub fn apply(action: Action, state: &mut UiState, cache: &Cache) -> Option<Effec
             complete::complete(&mut state.command, &mut state.completion);
         }
         Action::Complete if state.mode == Mode::Insert => {
-            if let Some(channel_id) = state.current {
-                complete::complete_with(&mut state.input, &mut state.completion, |line| {
-                    mentions::candidates(cache, channel_id, line)
-                });
-            }
+            let channel_id = state.current;
+            let snippets = &state.snippets;
+            // `@word` and `;word` never overlap: at most one of them has candidates.
+            complete::complete_with(&mut state.input, &mut state.completion, |line| {
+                let mentioned = channel_id
+                    .map(|channel_id| mentions::candidates(cache, channel_id, line))
+                    .unwrap_or_default();
+                if mentioned.1.is_empty() {
+                    snippets::candidates(snippets, line)
+                } else {
+                    mentioned
+                }
+            });
         }
         Action::Complete => {}
         Action::Down | Action::Up if state.mode == Mode::Search => {
@@ -514,7 +522,11 @@ fn activate(state: &mut UiState, cache: &Cache) -> Option<Effect> {
             state.open(*id);
             Some(Effect::Open(*id))
         }
-        Entry::Header(_) | Entry::Category(_) | Entry::Forum(_) => None,
+        Entry::Header(_)
+        | Entry::Category(_)
+        | Entry::Forum(_)
+        | Entry::Voice { .. }
+        | Entry::VoiceUser { .. } => None,
     }
 }
 
@@ -565,7 +577,11 @@ fn details_subject(state: &UiState, cache: &Cache) -> Option<Subject> {
                 Entry::Dm { id, .. } | Entry::Channel { id, .. } | Entry::Thread { id, .. } => {
                     Some(channel_subject(cache, *id))
                 }
-                Entry::Header(_) | Entry::Category(_) | Entry::Forum(_) => None,
+                Entry::Header(_)
+                | Entry::Category(_)
+                | Entry::Forum(_)
+                | Entry::Voice { .. }
+                | Entry::VoiceUser { .. } => None,
             }
         }
     }
@@ -1043,6 +1059,27 @@ mod tests {
         // Without an `@word` before the cursor, Tab does nothing.
         apply(Action::Complete, &mut state, &cache);
         assert_eq!(state.input.text(), "hi @friend ");
+    }
+
+    #[test]
+    fn tab_completes_a_snippet_while_writing() {
+        let cache = cache();
+        let mut state = UiState {
+            mode: Mode::Insert,
+            snippets: cord_snippets::SnippetSet::parse("shrug = x\nhello = Hi {1}").unwrap(),
+            ..UiState::default()
+        };
+        for c in "well ;sh".chars() {
+            apply(Action::Type(c), &mut state, &cache);
+        }
+        apply(Action::Complete, &mut state, &cache);
+        assert_eq!(state.input.text(), "well ;shrug ");
+        // A snippet with arguments stops at its parenthesis.
+        for c in ";he".chars() {
+            apply(Action::Type(c), &mut state, &cache);
+        }
+        apply(Action::Complete, &mut state, &cache);
+        assert_eq!(state.input.text(), "well ;shrug ;hello(");
     }
 
     #[test]
