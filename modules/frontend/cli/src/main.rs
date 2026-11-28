@@ -4,6 +4,7 @@
 //!
 //! - `count`: loads the new messages into the cache (on disk, like the TUI) and prints
 //!   how many unread messages there are.
+//! - `search [-n <count>] <word>...`: prints the cached messages that contain the words.
 //!
 //! Logging is controlled by `RUST_LOG` (default `warn`).
 
@@ -16,7 +17,7 @@ use std::process::ExitCode;
 
 use crate::commands::Command;
 
-const USAGE: &str = "usage: cord-cli <command>\n\ncommands:\n  count    load new messages and print the number of unread ones";
+const USAGE: &str = "usage: cord-cli <command>\n\ncommands:\n  count                          load new messages and print the number of unread ones\n  search [-n <count>] <word>...  print the cached messages containing the words, newest first";
 
 #[tokio::main]
 async fn main() -> ExitCode {

@@ -27,6 +27,14 @@ impl Exit {
         }
     }
 
+    /// A normal exit with something to tell once the terminal is restored.
+    pub fn notice(message: impl Into<String>) -> Self {
+        Self {
+            code: ExitCode::SUCCESS,
+            message: Some(message.into()),
+        }
+    }
+
     pub fn failure(message: impl Into<String>) -> Self {
         Self {
             code: ExitCode::FAILURE,
@@ -52,6 +60,8 @@ pub fn handle(
             )));
         }
         Ok(ClientEvent::Disconnected { .. }) => state.error("disconnected"),
+        // The messages are in the cache: the next frame shows them and the search finds them.
+        Ok(ClientEvent::MessagesRestored) => {}
         Ok(ClientEvent::Reconnecting { attempt, delay }) => {
             state.info(format!("reconnecting (attempt {attempt}) in {delay:?}"));
         }

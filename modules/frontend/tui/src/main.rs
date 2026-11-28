@@ -25,6 +25,7 @@ mod gpg;
 mod help;
 mod keymap;
 mod logging;
+mod login;
 mod markdown;
 mod members;
 mod mentions;
@@ -79,9 +80,11 @@ async fn main() -> ExitCode {
         }
     };
 
-    // No token yet: log in by scanning a QR code (this prints before the screen is taken).
+    // No token yet: log in by scanning a QR code or by pasting a token (this happens
+    // before the screen is taken).
     if let Err(error) =
-        cord_core::ensure_token(&state, |step| eprintln!("{}\n", step.describe())).await
+        cord_core::ensure_token_or_paste(&state, |step| login::show(&step), login::paste_token())
+            .await
     {
         eprintln!("error: {error}");
         return ExitCode::FAILURE;
@@ -136,7 +139,11 @@ async fn main() -> ExitCode {
     ratatui::restore();
 
     if let Some(message) = &exit.message {
-        eprintln!("error: {message}");
+        if exit.code == ExitCode::SUCCESS {
+            eprintln!("{message}");
+        } else {
+            eprintln!("error: {message}");
+        }
     }
     match app.shutdown().await {
         Ok(()) => exit.code,

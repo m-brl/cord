@@ -42,6 +42,8 @@ pub enum Outcome {
         name: String,
         interested: bool,
     },
+    /// What we are interested in was read into the cache.
+    InterestLoaded,
     GpgLinked {
         name: String,
         fingerprint: Fingerprint,
@@ -77,7 +79,7 @@ pub enum Outcome {
     Failed(CoreError),
 }
 
-/// Runs one effect. [`Effect::Quit`] is handled by the app and does nothing here.
+/// Runs one effect. [`Effect::Quit`] and [`Effect::Disconnect`] are handled by the app and does nothing here.
 pub async fn run(client: Arc<Client>, gpg: Gpg, effect: Effect) -> Outcome {
     match effect {
         Effect::Open(channel_id) => match open(&client, channel_id).await {
@@ -181,6 +183,10 @@ pub async fn run(client: Arc<Client>, gpg: Gpg, effect: Effect) -> Outcome {
             Ok(()) => Outcome::InterestSet { name, interested },
             Err(error) => Outcome::Failed(error),
         },
+        Effect::LoadInterest(guild_id) => match client.load_event_interest(guild_id).await {
+            Ok(()) => Outcome::InterestLoaded,
+            Err(error) => Outcome::Failed(error),
+        },
         Effect::SetStar { id, starred } => match client.state().set_starred(id, starred) {
             Ok(()) => Outcome::StarSaved,
             Err(error) => Outcome::Failed(error.into()),
@@ -198,7 +204,7 @@ pub async fn run(client: Arc<Client>, gpg: Gpg, effect: Effect) -> Outcome {
             Err(error) => Outcome::Failed(CoreError::Task(error)),
         },
         Effect::Download(files) => download(&client, &files).await,
-        Effect::Quit => Outcome::Opened,
+        Effect::Quit | Effect::Disconnect => Outcome::Opened,
     }
 }
 
@@ -385,7 +391,8 @@ pub fn apply(outcome: Outcome, state: &mut UiState, cache: &Cache) {
         | Outcome::Sent
         | Outcome::Edited
         | Outcome::Deleted
-        | Outcome::StarSaved => {}
+        | Outcome::StarSaved
+        | Outcome::InterestLoaded => {}
         Outcome::DmOpened(channel_id) => state.open(channel_id),
         Outcome::InterestSet { name, interested } if interested => {
             state.info(format!("interested in {name}"));

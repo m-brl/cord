@@ -291,6 +291,55 @@ impl Client {
             .await?)
     }
 
+    /// Learns which events of a guild the account is already interested in: the gateway
+    /// only announces changes, so what was set before this session must be asked.
+    ///
+    /// An event that cannot be checked keeps the state we had.
+    pub async fn load_event_interest(&self, guild_id: Snowflake) -> Result<(), CoreError> {
+        /// How many users one request asks for.
+        const PAGE: u8 = 100;
+        /// Bound on the requests made for one event, whatever its audience.
+        const MAX_PAGES: usize = 20;
+        let (me, event_ids) = {
+            let cache = self.cache.read();
+            let ids: Vec<_> = cache
+                .scheduled_events()
+                .in_guild(guild_id)
+                .iter()
+                .map(|e| e.id)
+                .collect();
+            (cache.users().current_user_id(), ids)
+        };
+        let Some(me) = me else { return Ok(()) };
+        'events: for event_id in event_ids {
+            let mut after = None;
+            let mut found = false;
+            for _ in 0..MAX_PAGES {
+                let page = match self
+                    .http
+                    .event_interested_users(guild_id, event_id, after, PAGE)
+                    .await
+                {
+                    Ok(page) => page,
+                    Err(error) => {
+                        tracing::warn!(%error, %event_id, "cannot read who is interested");
+                        continue 'events;
+                    }
+                };
+                found = page.contains(&me);
+                match page.iter().max() {
+                    Some(last) if !found && page.len() >= usize::from(PAGE) => after = Some(*last),
+                    _ => break,
+                }
+            }
+            self.cache
+                .write()
+                .scheduled_events_mut()
+                .set_interested(event_id, found);
+        }
+        Ok(())
+    }
+
     /// Asks for typing, presence and thread events of a guild, plus the member list of
     /// the given channels — what the web client does when a guild is opened.
     pub async fn subscribe_guild(

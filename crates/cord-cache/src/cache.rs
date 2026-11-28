@@ -83,6 +83,11 @@ impl Cache {
         &self.scheduled_events
     }
 
+    /// For recording what REST says of our own interest in events.
+    pub fn scheduled_events_mut(&mut self) -> &mut ScheduledEventStore {
+        &mut self.scheduled_events
+    }
+
     /// Whether the channel has messages newer than the user's read position.
     pub fn is_unread(&self, channel_id: Snowflake) -> bool {
         let Some(last) = self

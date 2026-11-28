@@ -138,6 +138,8 @@ pub enum Effect {
         name: String,
         interested: bool,
     },
+    /// Asks which events of a guild we are already interested in.
+    LoadInterest(Snowflake),
     /// Links a user to a key of the local keyring; `name` is what the user is called.
     GpgLink {
         user_id: Snowflake,
@@ -145,6 +147,8 @@ pub enum Effect {
         fingerprint: Fingerprint,
     },
     Quit,
+    /// Forgets the saved token, then leaves.
+    Disconnect,
 }
 
 pub fn apply(action: Action, state: &mut UiState, cache: &Cache) -> Option<Effect> {
@@ -434,6 +438,16 @@ fn submit(state: &mut UiState, cache: &Cache) -> Option<Effect> {
                     state.open(id);
                     Some(Effect::Open(id))
                 }
+                Target::Message {
+                    channel_id,
+                    message_id,
+                } => {
+                    state.open(channel_id);
+                    state.selected = Some(message_id);
+                    state.mode = Mode::Select;
+                    state.info(SELECT_HINT);
+                    Some(Effect::Open(channel_id))
+                }
                 Target::Guild(id) => {
                     state.expanded.insert(id);
                     state.focus = Focus::Sidebar;
@@ -612,10 +626,10 @@ fn start_select(state: &mut UiState, cache: &Cache) {
     state.selected = Some(newest.id);
     state.focus = Focus::Messages;
     state.mode = Mode::Select;
-    state.info(
-        "select: j k move, Enter opens a PGP message, r reply, m modify yours, i details, d download, Esc cancels",
-    );
+    state.info(SELECT_HINT);
 }
+
+const SELECT_HINT: &str = "select: j k move, Enter opens a PGP message, r reply, m modify yours, i details, d download, Esc cancels";
 
 /// Moves the cursor over the messages; at the oldest one, asks for older ones.
 fn move_selection(action: Action, state: &mut UiState, cache: &Cache) -> Option<Effect> {
@@ -662,7 +676,7 @@ fn activate(state: &mut UiState, cache: &Cache) -> Option<Effect> {
                 guild_id: *guild_id,
                 cursor: 0,
             });
-            None
+            Some(Effect::LoadInterest(*guild_id))
         }
         Entry::Header(_)
         | Entry::Category(_)
@@ -895,7 +909,11 @@ mod tests {
         announce(&mut cache, 1, "2026-12-03T20:00:00+00:00");
         let mut state = UiState::default();
         on_events_row(&mut state, &cache);
-        assert_eq!(apply(Action::Activate, &mut state, &cache), None);
+        // Opening the window asks which events we are already interested in.
+        assert_eq!(
+            apply(Action::Activate, &mut state, &cache),
+            Some(Effect::LoadInterest(GUILD))
+        );
         assert_eq!(
             state.events,
             Some(EventsWindow {
@@ -1152,6 +1170,30 @@ mod tests {
         apply(Action::Type('z'), &mut state, &cache);
         assert_eq!(apply(Action::Submit, &mut state, &cache), None);
         assert!(state.status.is_some());
+    }
+
+    #[test]
+    fn search_opens_a_message_selected() {
+        let mut cache = cache();
+        cache
+            .messages_mut()
+            .insert_many([crate::test_support::message(
+                GENERAL,
+                Some(GUILD),
+                2,
+                "deploy tonight",
+            )]);
+        let mut state = UiState::default();
+        apply(Action::Search, &mut state, &cache);
+        for c in "\"deploy".chars() {
+            apply(Action::Type(c), &mut state, &cache);
+        }
+        let effect = apply(Action::Submit, &mut state, &cache);
+        assert_eq!(effect, Some(Effect::Open(GENERAL)));
+        assert_eq!(state.current, Some(GENERAL));
+        assert_eq!(state.selected, Some(Snowflake(500)));
+        assert_eq!(state.mode, Mode::Select);
+        assert_eq!(state.focus, Focus::Messages);
     }
 
     #[test]
@@ -1482,6 +1524,7 @@ mod tests {
             apply(Action::Submit, &mut state, &cache)
         };
         assert_eq!(run("q"), Some(Effect::Quit));
+        assert_eq!(run("disconnect"), Some(Effect::Disconnect));
         assert_eq!(run("nope"), None);
         assert_eq!(state.mode, Mode::Normal);
         assert!(matches!(state.status, Some(crate::state::Status::Error(_))));

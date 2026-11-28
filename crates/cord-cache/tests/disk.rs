@@ -179,3 +179,14 @@ fn memory_store_latest_page_drops_deleted_messages() {
     store.replace_latest(GENERAL, Vec::new());
     assert_eq!(store.in_channel(GENERAL).count(), 0);
 }
+
+#[test]
+fn all_lists_every_stored_message_by_channel() {
+    let db = MessageDb::open_in_memory().unwrap();
+    create(&db, message(2, DM, None, "second"));
+    create(&db, message(1, DM, None, "first"));
+    create(&db, message(7, GENERAL, Some(GUILD), "guild"));
+
+    let all = db.all().unwrap();
+    assert_eq!(ids(&all), vec![7, 1, 2], "by channel id, then message id");
+}

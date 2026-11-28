@@ -297,3 +297,25 @@ async fn downloads_a_file_without_the_api_headers() {
     let other = client.download("file:///etc/passwd").await;
     assert!(matches!(other, Err(HttpError::Transport(_))), "{other:?}");
 }
+
+#[tokio::test]
+async fn lists_the_users_interested_in_an_event() {
+    let server = MockServer::start().await;
+    let (client, _) = client(&server);
+    Mock::given(method("GET"))
+        .and(path("/api/v9/guilds/10/scheduled-events/5/users"))
+        .and(query_param("limit", "100"))
+        .and(query_param("after", "3"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+            {"guild_scheduled_event_id": "5", "user_id": "4", "user": {"id": "4", "username": "a"}},
+            {"guild_scheduled_event_id": "5", "user": {"id": "8", "username": "b"}},
+        ])))
+        .mount(&server)
+        .await;
+
+    let users = client
+        .event_interested_users(Snowflake(10), Snowflake(5), Some(Snowflake(3)), 100)
+        .await
+        .unwrap();
+    assert_eq!(users, [Snowflake(4), Snowflake(8)]);
+}

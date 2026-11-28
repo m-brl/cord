@@ -53,7 +53,10 @@ pub fn sections() -> Vec<Section> {
                     "close the members, then drop the reply being prepared",
                 ),
                 (":", "type a command"),
-                ("/", "search: @ people, # text channels, * servers"),
+                (
+                    "/",
+                    "search: @ people, # text channels, * servers, \" messages",
+                ),
                 ("?", "this help"),
                 ("Ctrl-c", "quit"),
             ]),

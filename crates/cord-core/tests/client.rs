@@ -209,6 +209,10 @@ async fn connects_fills_cache_and_sends_messages() {
         panic!("expected READY");
     };
     assert!(matches!(*ready, Event::Ready(_)));
+    assert!(matches!(
+        next_event(&mut events).await,
+        ClientEvent::MessagesRestored
+    ));
     {
         let cache = client.cache().read();
         assert_eq!(cache.guilds().get(Snowflake(10)).unwrap().name, "Guild");

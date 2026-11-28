@@ -1,8 +1,9 @@
-//! First login: when there is no token yet, get one by scanning a QR code.
+//! First login: when there is no token yet, get one by scanning a QR code or by pasting it.
 
+use std::future::Future;
 use std::sync::Arc;
 
-use cord_auth::AuthError;
+use cord_auth::{AuthError, Token};
 use cord_gateway::TungsteniteConnector;
 use cord_http::{DefaultHeaders, HttpClient, ReqwestTransport};
 use cord_identity::{ClientProperties, DiscordEnv, UserAgent};
@@ -21,13 +22,43 @@ const ATTEMPTS: u32 = 3;
 /// show, and the token is saved in the state database, so that this happens once.
 pub async fn ensure_token(
     state: &Arc<StateDb>,
-    mut on_step: impl FnMut(Step),
+    on_step: impl FnMut(Step),
+) -> Result<(), CoreError> {
+    ensure_token_or_paste(state, on_step, std::future::pending()).await
+}
+
+/// Like [`ensure_token`], with a second way to log in next to the QR code: `pasted`
+/// resolves with a token typed or pasted by the user. Whichever finishes first wins and
+/// the other is dropped. A `None` means the frontend has nothing to offer (no terminal,
+/// closed input): the QR code stays the only way.
+pub async fn ensure_token_or_paste(
+    state: &Arc<StateDb>,
+    on_step: impl FnMut(Step),
+    pasted: impl Future<Output = Option<String>>,
 ) -> Result<(), CoreError> {
     match defaults::token_source(state.clone()).token().await {
         Err(AuthError::AllFailed(_)) => {}
         other => return other.map(drop).map_err(CoreError::from),
     }
 
+    let pasted = async {
+        match pasted.await {
+            Some(raw) => raw,
+            None => std::future::pending().await,
+        }
+    };
+    let scanned = scan_qr(on_step);
+    tokio::pin!(scanned, pasted);
+    let token = tokio::select! {
+        token = &mut scanned => token?,
+        raw = &mut pasted => Token::parse(&raw)?,
+    };
+    state.set_token(&token)?;
+    Ok(())
+}
+
+/// The QR code login, retried while the codes expire.
+async fn scan_qr(mut on_step: impl FnMut(Step)) -> Result<Token, CoreError> {
     let env = DiscordEnv::default();
     let user_agent = UserAgent::default();
     let build = defaults::build_number_source(&env, &user_agent)
@@ -52,6 +83,5 @@ pub async fn ensure_token(
             Err(error) => return Err(error.into()),
         }
     };
-    state.set_token(&token)?;
-    Ok(())
+    Ok(token)
 }

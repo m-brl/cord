@@ -15,6 +15,9 @@ pub enum ClientEvent {
         action: CloseAction,
         code: Option<u16>,
     },
+    /// The messages kept on disk are back in the cache (and searchable), after the
+    /// behaviors. Follows every READY, whether or not there was anything to restore.
+    MessagesRestored,
     Reconnecting {
         attempt: u32,
         delay: Duration,

@@ -137,9 +137,24 @@ impl App {
         self.run_effect(effect)
     }
 
+    /// Forgets the saved token; the caller leaves, which closes the session.
+    fn disconnect(&self) -> Exit {
+        match self.client.state().clear_token() {
+            Err(error) => Exit::failure(format!("cannot forget the token: {error}")),
+            // `$DISCORD_TOKEN` comes first when the token is looked up: it is not ours to unset.
+            Ok(_) if std::env::var_os(cord_core::TOKEN_ENV_VAR).is_some() => Exit::notice(format!(
+                "token forgotten, but ${} is set and will be used at the next start",
+                cord_core::TOKEN_ENV_VAR
+            )),
+            Ok(true) => Exit::notice("disconnected: the token was forgotten"),
+            Ok(false) => Exit::notice("disconnected: there was no saved token"),
+        }
+    }
+
     fn run_effect(&mut self, effect: Option<Effect>) -> Option<Exit> {
         match effect {
             Some(Effect::Quit) => Some(Exit::success()),
+            Some(Effect::Disconnect) => Some(self.disconnect()),
             Some(effect) => {
                 self.tasks
                     .spawn(tasks::run(self.client.clone(), self.gpg.clone(), effect));

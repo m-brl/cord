@@ -7,8 +7,8 @@ A Discord **user-client** (not a bot) written in Rust: a small set of libraries 
 
 ## Features
 
-- **Terminal UI** (`cord-tui`): vim-style modal interface (normal / insert / select / search modes) with a server and DM sidebar, message view, member list, replies, file attachments (including pasting a file or image from the clipboard), status and custom status, pinned servers, and a built-in help panel (`?`).
-- **Command line** (`cord-cli`): non-interactive, one command per invocation. Currently `count` loads new messages and prints the number of unread ones.
+- **Terminal UI** (`cord-tui`): vim-style modal interface (normal / insert / select / search modes) with a server and DM sidebar, message view, member list, replies, file attachments (including pasting a file or image from the clipboard), status and custom status, pinned servers, and a built-in help panel (`?`). `/` searches people (`@`), channels (`#`), servers (`*`) and, with `"`, the cached messages.
+- **Command line** (`cord-cli`): non-interactive, one command per invocation. `count` loads new messages and prints the number of unread ones; `search [-n <count>] <word>...` prints the cached messages that contain the words, newest first.
 - **QR-code login**: with no stored token, the frontends start the remote-auth flow and show a QR code to scan with the Discord mobile app.
 - **Discord markdown**: bold, italic, underline, strikethrough, inline code, code blocks, quotes and spoilers (hidden as `█`) are rendered, not shown as raw markers.
 - **Snippets**: `;shrug` in a message expands to text you defined (see below), and Tab completes the name while you write.
@@ -52,6 +52,7 @@ There is no global Rust toolchain requirement: the repository ships a Nix flake 
 ```sh
 nix develop -c cargo run -p cord-tui                 # full-screen frontend
 nix develop -c cargo run -p cord-cli -- count        # print the unread message count
+nix develop -c cargo run -p cord-cli -- search deploy # print the cached messages containing "deploy"
 ```
 
 Without Nix, any Rust toolchain at 1.85 or newer (edition 2024) works, with `pkg-config` installed.

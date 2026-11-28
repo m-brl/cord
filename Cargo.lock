@@ -319,6 +319,8 @@ name = "cord-cli"
 version = "0.1.0"
 dependencies = [
  "cord-core",
+ "cord-gpg",
+ "serde_json",
  "thiserror 2.0.21",
  "tokio",
  "tracing",

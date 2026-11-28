@@ -17,10 +17,10 @@ pub mod system;
 pub use builder::ClientBuilder;
 pub use cache_view::CacheView;
 pub use client::Client;
-pub use defaults::open_state_db;
+pub use defaults::{TOKEN_ENV_VAR, open_state_db};
 pub use error::CoreError;
 pub use event::ClientEvent;
-pub use login::ensure_token;
+pub use login::{ensure_token, ensure_token_or_paste};
 
 /// Re-exports so that a UI only needs this crate.
 pub use cord_auth as auth;

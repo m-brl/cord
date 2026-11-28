@@ -15,10 +15,12 @@ use crate::error::CliError;
 /// How long to wait for READY before giving up.
 const READY_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// Connects, waits for READY (the cache is then filled), runs the command, shuts down.
+/// Connects, waits for READY (the cache is then filled; and, for the commands that read
+/// the messages kept on disk, until they are back in it), runs the command, shuts down.
 pub async fn run(command: Command, state: Arc<StateDb>) -> Result<(), CliError> {
     let (client, mut events) = ClientBuilder::new().state_db(state).connect().await?;
-    let result = match wait_ready(&mut events).await {
+    let ready = wait_ready(&mut events, command.needs_stored_messages()).await;
+    let result = match ready {
         Ok(()) => commands::execute(command, &client).await,
         Err(error) => Err(error),
     };
@@ -27,13 +29,21 @@ pub async fn run(command: Command, state: Arc<StateDb>) -> Result<(), CliError> 
     Ok(shutdown?)
 }
 
-async fn wait_ready(events: &mut broadcast::Receiver<ClientEvent>) -> Result<(), CliError> {
+async fn wait_ready(
+    events: &mut broadcast::Receiver<ClientEvent>,
+    stored_messages: bool,
+) -> Result<(), CliError> {
     let wait = async {
+        let mut ready = false;
         loop {
             match events.recv().await {
                 Ok(ClientEvent::Dispatch(event)) if matches!(*event, Event::Ready(_)) => {
-                    return Ok(());
+                    ready = true;
+                    if !stored_messages {
+                        return Ok(());
+                    }
                 }
+                Ok(ClientEvent::MessagesRestored) if ready => return Ok(()),
                 Ok(ClientEvent::Disconnected {
                     action: CloseAction::Fatal,
                     code,

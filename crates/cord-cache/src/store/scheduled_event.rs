@@ -45,6 +45,19 @@ impl ScheduledEventStore {
         self.mine.contains(&event_id)
     }
 
+    /// Records what we learned over REST about our own interest in an event we know of.
+    /// Only the gateway tells us when it changes, so this is how a session starts knowing.
+    pub fn set_interested(&mut self, event_id: Snowflake, interested: bool) {
+        if !self.events.contains_key(&event_id) {
+            return;
+        }
+        if interested {
+            self.mine.insert(event_id);
+        } else {
+            self.mine.remove(&event_id);
+        }
+    }
+
     pub fn len(&self) -> usize {
         self.events.len()
     }
@@ -189,6 +202,18 @@ mod tests {
 
     fn ids(store: &ScheduledEventStore) -> Vec<u64> {
         store.in_guild(GUILD).iter().map(|e| e.id.0).collect()
+    }
+
+    #[test]
+    fn interest_learned_over_rest_is_kept_and_only_for_known_events() {
+        let mut store = ScheduledEventStore::default();
+        store.apply(&create(1, "2026-12-03T20:00:00+00:00"));
+        store.set_interested(Snowflake(1), true);
+        assert!(store.is_interested(Snowflake(1)));
+        store.set_interested(Snowflake(1), false);
+        assert!(!store.is_interested(Snowflake(1)));
+        store.set_interested(Snowflake(9), true);
+        assert!(!store.is_interested(Snowflake(9)));
     }
 
     #[test]

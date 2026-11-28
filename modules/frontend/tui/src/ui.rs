@@ -1042,10 +1042,12 @@ mod tests {
             ..UiState::default()
         };
         complete::complete(&mut state.command, &mut state.completion);
-        // One row per command, plus the borders and the command line.
-        let height = u16::try_from(crate::commands::ALL.len()).unwrap() + 5;
-        let (screen, _) = render_sized(&state, &cache(), 100, height);
-        for command in crate::commands::ALL {
+        // One row per command, up to the cap, plus the borders and the command line.
+        let rows = u16::try_from(crate::commands::ALL.len())
+            .unwrap()
+            .min(MAX_COMPLETIONS);
+        let (screen, _) = render_sized(&state, &cache(), 100, rows + 5);
+        for command in crate::commands::ALL.iter().take(usize::from(rows)) {
             assert!(
                 screen.contains(&command.usage()),
                 "missing {} in\n{screen}",

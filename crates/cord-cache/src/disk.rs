@@ -114,6 +114,23 @@ impl MessageDb {
         Ok(messages)
     }
 
+    /// Every stored message, as received, grouped by channel and oldest first within a
+    /// channel. A row that no longer decodes (the model changed since it was written) is
+    /// left out rather than hiding all the others.
+    pub fn all(&self) -> Result<Vec<Message>, DiskError> {
+        let conn = self.conn();
+        let mut statement =
+            conn.prepare_cached("SELECT data FROM messages ORDER BY channel_id, message_id")?;
+        let rows = statement.query_map([], |row| row.get::<_, String>(0))?;
+        let mut messages = Vec::new();
+        for row in rows {
+            if let Ok(message) = serde_json::from_str(&row?) {
+                messages.push(message);
+            }
+        }
+        Ok(messages)
+    }
+
     /// Marks a channel as opened: from now on it keeps [`RECENT_LIMIT`] messages, until
     /// [`OPENED_CAPACITY`] channels have been opened more recently.
     pub fn record_opened(

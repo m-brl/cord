@@ -571,7 +571,7 @@ pub fn message_preview(cache: &Cache, message: &Message) -> String {
     format!("{}: {content}", author_name(cache, message))
 }
 
-fn author_name(cache: &Cache, message: &Message) -> String {
+pub fn author_name(cache: &Cache, message: &Message) -> String {
     cache
         .display_name(crate::mentions::guild_of(cache, message), message.author.id)
         .unwrap_or(&message.author.username)

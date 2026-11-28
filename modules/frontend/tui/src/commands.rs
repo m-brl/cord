@@ -23,6 +23,7 @@ pub enum Kind {
     Gpg,
     Sign,
     Encrypt,
+    Disconnect,
 }
 
 #[derive(Debug)]
@@ -111,6 +112,13 @@ pub const ALL: &[Command] = &[
         summary: "encrypt the next message for this DM or group's members and you (again to undo)",
     },
     Command {
+        kind: Kind::Disconnect,
+        name: "disconnect",
+        aliases: &["logout"],
+        args: "",
+        summary: "forget the saved token and leave cord (the next start logs in again)",
+    },
+    Command {
         kind: Kind::Quit,
         name: "quit",
         aliases: &["q", "q!", "qa"],
@@ -144,6 +152,7 @@ pub fn run(line: &str, state: &mut UiState, cache: &Cache) -> Option<Effect> {
     };
     match command.kind {
         Kind::Quit => return Some(Effect::Quit),
+        Kind::Disconnect => return Some(Effect::Disconnect),
         Kind::Help => help(state, argument),
         Kind::Attach => attach(state, argument),
         Kind::Detach => detach(state, argument),
@@ -642,6 +651,7 @@ mod tests {
         assert_eq!(find("quit").map(|c| c.kind), Some(Kind::Quit));
         assert_eq!(find("q!").map(|c| c.kind), Some(Kind::Quit));
         assert_eq!(find("a").map(|c| c.kind), Some(Kind::Attach));
+        assert_eq!(find("logout").map(|c| c.kind), Some(Kind::Disconnect));
         assert!(find("nope").is_none());
     }
 
