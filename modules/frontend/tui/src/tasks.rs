@@ -28,6 +28,10 @@ pub enum Outcome {
         result: Result<usize, CoreError>,
     },
     Sent,
+    /// One of our messages was modified.
+    Edited,
+    /// One of our messages was deleted.
+    Deleted,
     /// Files to attach that the clipboard held (an image is saved as a file); empty if it
     /// held nothing to attach.
     Pasted(Vec<PathBuf>),
@@ -60,6 +64,13 @@ pub enum Outcome {
         text: String,
         attachments: Vec<PathBuf>,
         reply_to: Option<Snowflake>,
+        protection: Protection,
+        error: CoreError,
+    },
+    /// The modification was refused: the text goes back to the input.
+    EditFailed {
+        message_id: Snowflake,
+        text: String,
         protection: Protection,
         error: CoreError,
     },
@@ -120,6 +131,29 @@ pub async fn run(client: Arc<Client>, gpg: Gpg, effect: Effect) -> Outcome {
                 protection,
                 error,
             },
+        },
+        Effect::Edit {
+            channel_id,
+            message_id,
+            text,
+            protection,
+        } => match edit(&client, &gpg, channel_id, message_id, &text, protection).await {
+            Ok(()) => Outcome::Edited,
+            Err(error) => Outcome::EditFailed {
+                message_id,
+                text,
+                protection,
+                error,
+            },
+        },
+        Effect::Delete {
+            channel_id,
+            message_id,
+        } => match client.delete_message(channel_id, message_id).await {
+            Ok(()) => Outcome::Deleted,
+            Err(error) => Outcome::Failed(CoreError::Task(format!(
+                "cannot delete the message: {error}"
+            ))),
         },
         Effect::Reveal {
             message_id,
@@ -203,8 +237,59 @@ async fn paste_clipboard() -> Result<Vec<PathBuf>, String> {
     }
 }
 
-/// Signs and/or encrypts the text if asked to (never falling back to clear text), reads the
-/// files, then sends the message with them.
+/// Resolves the mentions of the text, then signs and/or encrypts it if asked to (never
+/// falling back to clear text).
+async fn prepare(
+    client: &Client,
+    gpg: &Gpg,
+    channel_id: Snowflake,
+    text: &str,
+    protection: Protection,
+) -> Result<String, CoreError> {
+    let mentioned = crate::mentions::outgoing(&client.cache().read(), channel_id, text);
+    if protection.is_none() {
+        return Ok(mentioned);
+    }
+    let (to, me) = {
+        let cache = client.cache().read();
+        let to = cache
+            .channels()
+            .get(channel_id)
+            .filter(|channel| channel.kind.is_private())
+            .map(|channel| channel.recipient_ids())
+            .unwrap_or_default();
+        (to, cache.users().current_user_id())
+    };
+    cord_gpg::protect(
+        &gpg.store,
+        &*gpg.cipher,
+        protection,
+        &to,
+        me,
+        &mentioned,
+        DEFAULT_MAX_LEN,
+    )
+    .await
+    .map_err(|error| CoreError::Task(describe(client, error)))
+}
+
+/// Replaces the text of one of our messages, prepared as a new message would be.
+async fn edit(
+    client: &Client,
+    gpg: &Gpg,
+    channel_id: Snowflake,
+    message_id: Snowflake,
+    text: &str,
+    protection: Protection,
+) -> Result<(), CoreError> {
+    let text = prepare(client, gpg, channel_id, text, protection).await?;
+    client
+        .edit_message(channel_id, message_id, text)
+        .await
+        .map(drop)
+}
+
+/// Prepares the text, reads the files, then sends the message with them.
 async fn send(
     client: &Client,
     gpg: &Gpg,
@@ -214,35 +299,7 @@ async fn send(
     reply_to: Option<Snowflake>,
     protection: Protection,
 ) -> Result<(), CoreError> {
-    let mentioned = crate::mentions::outgoing(&client.cache().read(), channel_id, text);
-    let text = mentioned.as_str();
-    let protected;
-    let text = if protection.is_none() {
-        text
-    } else {
-        let (to, me) = {
-            let cache = client.cache().read();
-            let to = cache
-                .channels()
-                .get(channel_id)
-                .filter(|channel| channel.kind.is_private())
-                .map(|channel| channel.recipient_ids())
-                .unwrap_or_default();
-            (to, cache.users().current_user_id())
-        };
-        protected = cord_gpg::protect(
-            &gpg.store,
-            &*gpg.cipher,
-            protection,
-            &to,
-            me,
-            text,
-            DEFAULT_MAX_LEN,
-        )
-        .await
-        .map_err(|error| CoreError::Task(describe(client, error)))?;
-        &protected
-    };
+    let text = prepare(client, gpg, channel_id, text, protection).await?;
     let mut files = Vec::with_capacity(attachments.len());
     for path in attachments {
         let data = tokio::fs::read(path)
@@ -324,7 +381,11 @@ async fn open(client: &Client, channel_id: Snowflake) -> Result<(), CoreError> {
 /// Updates the state from a finished task.
 pub fn apply(outcome: Outcome, state: &mut UiState, cache: &Cache) {
     match outcome {
-        Outcome::Opened | Outcome::Sent | Outcome::StarSaved => {}
+        Outcome::Opened
+        | Outcome::Sent
+        | Outcome::Edited
+        | Outcome::Deleted
+        | Outcome::StarSaved => {}
         Outcome::DmOpened(channel_id) => state.open(channel_id),
         Outcome::InterestSet { name, interested } if interested => {
             state.info(format!("interested in {name}"));
@@ -383,6 +444,21 @@ pub fn apply(outcome: Outcome, state: &mut UiState, cache: &Cache) {
             }
         }
         Outcome::Failed(error) => state.error(error.to_string()),
+        Outcome::EditFailed {
+            message_id,
+            text,
+            protection,
+            error,
+        } => {
+            // Back to the rewriting, unless something else is being written meanwhile.
+            if state.input.is_empty() && state.editing.is_none() {
+                state.input.set(text);
+                state.editing = Some(message_id);
+                state.protection = protection;
+                state.mode = crate::state::Mode::Insert;
+            }
+            state.error(format!("not modified: {error}"));
+        }
         Outcome::SendFailed {
             text,
             attachments,

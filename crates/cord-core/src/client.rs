@@ -141,6 +141,39 @@ impl Client {
         Ok(message)
     }
 
+    /// Replaces the text of one of our messages, through the behaviors (nothing is sent if
+    /// one of them fails). The gateway echo will update the cache again (harmlessly).
+    pub async fn edit_message(
+        &self,
+        channel_id: Snowflake,
+        message_id: Snowflake,
+        content: impl Into<String>,
+    ) -> Result<Message, CoreError> {
+        let mut content = content.into();
+        let target = self.send_target(channel_id);
+        self.behaviors.on_send(&target, &mut content).await?;
+        let mut message = self
+            .http
+            .edit_message(channel_id, message_id, &content)
+            .await?;
+        self.behaviors.on_message(&mut message).await;
+        self.cache
+            .write()
+            .messages_mut()
+            .insert_many([message.clone()]);
+        Ok(message)
+    }
+
+    /// Deletes one of our messages. The cache drops it when the gateway announces it.
+    pub async fn delete_message(
+        &self,
+        channel_id: Snowflake,
+        message_id: Snowflake,
+    ) -> Result<(), CoreError> {
+        self.http.delete_message(channel_id, message_id).await?;
+        Ok(())
+    }
+
     /// Who a message sent to `channel_id` would reach, from the cache.
     fn send_target(&self, channel_id: Snowflake) -> SendTarget {
         let cache = self.cache.read();

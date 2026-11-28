@@ -2,6 +2,7 @@
 
 use std::collections::{BTreeSet, HashMap};
 use std::path::PathBuf;
+use std::time::{Duration, Instant};
 
 use cord_core::model::{Snowflake, Status as Availability};
 use cord_gpg::{Protection, Revealed};
@@ -54,6 +55,9 @@ pub enum History {
     /// The beginning of the channel, or the cache capacity, was reached.
     Exhausted,
 }
+
+/// How long a message stays in the status line before it is cleared.
+pub const STATUS_TTL: Duration = Duration::from_secs(3);
 
 /// The one-line message under the input.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -273,6 +277,8 @@ pub struct UiState {
     pub selected: Option<Snowflake>,
     /// The message the next one answers.
     pub reply_to: Option<Snowflake>,
+    /// One of our messages whose text is being rewritten in the input (`m` in select mode).
+    pub editing: Option<Snowflake>,
     /// Files sent with the next message.
     pub attachments: Vec<PathBuf>,
     /// How the next message is signed and encrypted (`:sign`, `:encrypt`).
@@ -280,17 +286,44 @@ pub struct UiState {
     /// The armored messages opened with Enter, by message.
     pub reveals: HashMap<Snowflake, Reveal>,
     pub status: Option<Status>,
+    /// When `status` was last shown, to clear it after `STATUS_TTL`.
+    pub(crate) status_since: Option<Instant>,
     /// Your own status; unknown until READY.
     pub presence: Option<Availability>,
     /// The text behind your status, if there is one (and it is known).
     pub custom_status: Option<String>,
     /// `g` was typed: a second one goes to the top.
     pub pending_g: bool,
+    /// `x` was typed on this message: a second one deletes it.
+    pub pending_delete: Option<Snowflake>,
 }
 
 impl UiState {
     pub fn info(&mut self, text: impl Into<String>) {
-        self.status = Some(Status::Info(text.into()));
+        self.set_status(Status::Info(text.into()));
+    }
+
+    fn set_status(&mut self, status: Status) {
+        self.status = Some(status);
+        self.status_since = Some(Instant::now());
+    }
+
+    /// When the status line has to be cleared, if there is something in it.
+    pub fn status_deadline(&self) -> Option<Instant> {
+        self.status.as_ref()?;
+        // A status set without `info`/`error` has no start: it expires from the first check.
+        Some(self.status_since.unwrap_or_else(Instant::now) + STATUS_TTL)
+    }
+
+    /// Clears the status line once `STATUS_TTL` has passed since it was shown.
+    pub fn expire_status(&mut self, now: Instant) {
+        if self
+            .status_deadline()
+            .is_some_and(|deadline| now >= deadline)
+        {
+            self.status = None;
+            self.status_since = None;
+        }
     }
 
     pub fn open_help(&mut self) {
@@ -310,7 +343,7 @@ impl UiState {
     }
 
     pub fn error(&mut self, text: impl Into<String>) {
-        self.status = Some(Status::Error(text.into()));
+        self.set_status(Status::Error(text.into()));
     }
 
     /// Shows a channel from its latest messages.
@@ -319,6 +352,7 @@ impl UiState {
             self.current = Some(channel_id);
             self.history = History::Idle;
             self.reply_to = None;
+            self.editing = None;
             self.selected = None;
             self.protection = Protection::default();
             self.reveals.clear();
@@ -354,6 +388,30 @@ impl UiState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_status_line_clears_after_its_delay() {
+        let mut state = UiState::default();
+        assert_eq!(state.status_deadline(), None);
+
+        state.error("boom");
+        let shown = state.status_since.unwrap();
+        state.expire_status(shown + STATUS_TTL - Duration::from_millis(1));
+        assert!(state.status.is_some());
+        state.expire_status(shown + STATUS_TTL);
+        assert_eq!(state.status, None);
+        assert_eq!(state.status_deadline(), None);
+    }
+
+    #[test]
+    fn a_new_message_restarts_the_delay() {
+        let mut state = UiState::default();
+        state.info("first");
+        let first = state.status_deadline().unwrap();
+        state.info("second");
+        assert!(state.status_deadline().unwrap() >= first);
+        assert_eq!(state.status, Some(Status::Info("second".to_owned())));
+    }
 
     #[test]
     fn line_input_edits_at_cursor_with_multibyte_chars() {

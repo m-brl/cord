@@ -30,6 +30,10 @@ pub enum Action {
     Select,
     /// In select mode, `r`: answers the selected message.
     Reply,
+    /// In select mode, `m`: rewrites the selected message, if it is ours.
+    Edit,
+    /// In select mode, `x`: deletes the selected message, if it is ours (asks to press again).
+    Delete,
     /// In select mode, Enter: opens the selected PGP message, or hides it again.
     Reveal,
     /// In select mode, `i`: shows everything about the selected message.
@@ -76,6 +80,19 @@ pub enum Action {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Effect {
     Open(Snowflake),
+    /// Replaces the text of one of our messages.
+    Edit {
+        channel_id: Snowflake,
+        message_id: Snowflake,
+        text: String,
+        /// Signed and/or encrypted, if asked for.
+        protection: Protection,
+    },
+    /// Deletes one of our messages.
+    Delete {
+        channel_id: Snowflake,
+        message_id: Snowflake,
+    },
     /// Opens (creating it if need be) the DM with a user, then shows it.
     OpenDm {
         user_id: Snowflake,
@@ -134,6 +151,9 @@ pub fn apply(action: Action, state: &mut UiState, cache: &Cache) -> Option<Effec
     if action != Action::PendingG {
         state.pending_g = false;
     }
+    if action != Action::Delete {
+        state.pending_delete = None;
+    }
     if action != Action::Complete {
         state.completion = None;
     }
@@ -165,6 +185,10 @@ pub fn apply(action: Action, state: &mut UiState, cache: &Cache) -> Option<Effec
             state.info("replying: Enter sends, Esc then Esc again drops the reply");
         }
         Action::Reply => {}
+        Action::Edit if state.mode == Mode::Select => start_edit(state, cache),
+        Action::Edit => {}
+        Action::Delete if state.mode == Mode::Select => return delete(state, cache),
+        Action::Delete => {}
         Action::Reveal if state.mode == Mode::Select => return reveal(state, cache),
         Action::Reveal => {}
         Action::ShowInfo if state.mode == Mode::Select && state.selected.is_some() => {
@@ -192,6 +216,14 @@ pub fn apply(action: Action, state: &mut UiState, cache: &Cache) -> Option<Effec
             if state.focus == Focus::Members {
                 state.focus = Focus::Messages;
             }
+        }
+        // Escape while rewriting a message drops the change.
+        Action::Cancel if state.editing.is_some() => {
+            state.editing = None;
+            state.input.take();
+            state.protection = Protection::default();
+            state.mode = Mode::Normal;
+            state.info("edit dropped");
         }
         Action::Cancel => {
             // Then it drops the reply that was being prepared.
@@ -419,6 +451,9 @@ fn submit(state: &mut UiState, cache: &Cache) -> Option<Effect> {
         Mode::Select => None,
         Mode::Insert => {
             let channel_id = state.current?;
+            if let Some(message_id) = state.editing {
+                return submit_edit(state, cache, channel_id, message_id);
+            }
             if state.input.text().trim().is_empty() && state.attachments.is_empty() {
                 return None;
             }
@@ -436,6 +471,92 @@ fn submit(state: &mut UiState, cache: &Cache) -> Option<Effect> {
             })
         }
     }
+}
+
+/// `m` on the selected message: puts its text in the input to be rewritten, if it is ours.
+fn start_edit(state: &mut UiState, cache: &Cache) {
+    let (Some(channel_id), Some(id)) = (state.current, state.selected) else {
+        return;
+    };
+    let Some(message) = cache.messages().get(channel_id, id) else {
+        return;
+    };
+    if cache.users().current_user_id() != Some(message.author.id) {
+        state.error("only your own messages can be modified");
+        return;
+    }
+    if cord_gpg::armor(&message.content).is_some() {
+        state.error("a PGP message cannot be modified");
+        return;
+    }
+    if !state.input.is_empty() {
+        state.error("a message is being written: send it or clear it first");
+        return;
+    }
+    state.input.set(message.content.clone());
+    state.editing = Some(id);
+    state.reply_to = None;
+    state.selected = None;
+    state.mode = Mode::Insert;
+    state.info("modifying: Enter saves, Esc drops the change");
+}
+
+/// `x` on the selected message, if it is ours: the first press asks for confirmation, the
+/// second one (on the same message) deletes it.
+fn delete(state: &mut UiState, cache: &Cache) -> Option<Effect> {
+    let (channel_id, message_id) = (state.current?, state.selected?);
+    let message = cache.messages().get(channel_id, message_id)?;
+    if cache.users().current_user_id() != Some(message.author.id) {
+        state.error("only your own messages can be deleted");
+        return None;
+    }
+    if state.pending_delete != Some(message_id) {
+        state.pending_delete = Some(message_id);
+        state.info("press x again to delete this message");
+        return None;
+    }
+    state.pending_delete = None;
+    state.selected = None;
+    state.mode = Mode::Normal;
+    Some(Effect::Delete {
+        channel_id,
+        message_id,
+    })
+}
+
+/// Enter while rewriting a message: saves it, unless nothing changed.
+fn submit_edit(
+    state: &mut UiState,
+    cache: &Cache,
+    channel_id: Snowflake,
+    message_id: Snowflake,
+) -> Option<Effect> {
+    if state.input.text().trim().is_empty() {
+        state.error("a message cannot be emptied: Esc drops the change");
+        return None;
+    }
+    if !state.attachments.is_empty() {
+        state.error("files cannot be added to a message afterwards: :detach them");
+        return None;
+    }
+    let unchanged = cache
+        .messages()
+        .get(channel_id, message_id)
+        .is_some_and(|m| m.content == state.input.text())
+        && state.protection.is_none();
+    state.editing = None;
+    state.mode = Mode::Normal;
+    if unchanged {
+        state.input.take();
+        state.info("nothing changed");
+        return None;
+    }
+    Some(Effect::Edit {
+        channel_id,
+        message_id,
+        text: state.input.take(),
+        protection: std::mem::take(&mut state.protection),
+    })
 }
 
 /// Enter on the selected message: opens it if it is a PGP message, hides it if it is open.
@@ -492,7 +613,7 @@ fn start_select(state: &mut UiState, cache: &Cache) {
     state.focus = Focus::Messages;
     state.mode = Mode::Select;
     state.info(
-        "select: j k move, Enter opens a PGP message, r reply, i details, d download, Esc cancels",
+        "select: j k move, Enter opens a PGP message, r reply, m modify yours, i details, d download, Esc cancels",
     );
 }
 
@@ -1407,6 +1528,153 @@ mod tests {
             m
         }));
         cache
+    }
+
+    /// A cache with a message of ours (id 7) and one of a friend (id 8) in the DM.
+    fn with_mine_and_theirs() -> Cache {
+        let mut cache = cache();
+        cache
+            .messages_mut()
+            .insert_many([(7, 1), (8, 2)].map(|(id, author)| {
+                let mut m = message(DM, None, author, "hello");
+                m.id = Snowflake(id);
+                m
+            }));
+        cache
+    }
+
+    fn select(state: &mut UiState, cache: &Cache, id: u64) {
+        state.open(DM);
+        apply(Action::Select, state, cache);
+        state.selected = Some(Snowflake(id));
+    }
+
+    #[test]
+    fn x_twice_deletes_our_message() {
+        let cache = with_mine_and_theirs();
+        let mut state = UiState::default();
+        select(&mut state, &cache, 7);
+
+        assert_eq!(apply(Action::Delete, &mut state, &cache), None);
+        assert_eq!(state.pending_delete, Some(Snowflake(7)));
+        assert!(matches!(state.status, Some(crate::state::Status::Info(_))));
+        assert_eq!(
+            apply(Action::Delete, &mut state, &cache),
+            Some(Effect::Delete {
+                channel_id: DM,
+                message_id: Snowflake(7),
+            })
+        );
+        assert_eq!(state.mode, Mode::Normal);
+        assert_eq!(state.selected, None);
+        assert_eq!(state.pending_delete, None);
+    }
+
+    #[test]
+    fn another_action_or_message_cancels_the_deletion() {
+        let cache = with_mine_and_theirs();
+        let mut state = UiState::default();
+        select(&mut state, &cache, 7);
+        apply(Action::Delete, &mut state, &cache);
+        apply(Action::Up, &mut state, &cache);
+        assert_eq!(state.pending_delete, None);
+        assert_eq!(apply(Action::Delete, &mut state, &cache), None);
+    }
+
+    #[test]
+    fn someone_elses_message_cannot_be_deleted() {
+        let cache = with_mine_and_theirs();
+        let mut state = UiState::default();
+        select(&mut state, &cache, 8);
+        assert_eq!(apply(Action::Delete, &mut state, &cache), None);
+        assert_eq!(state.pending_delete, None);
+        assert!(matches!(state.status, Some(crate::state::Status::Error(_))));
+    }
+
+    #[test]
+    fn m_rewrites_our_message_and_enter_saves_it() {
+        let cache = with_mine_and_theirs();
+        let mut state = UiState::default();
+        select(&mut state, &cache, 7);
+
+        assert_eq!(apply(Action::Edit, &mut state, &cache), None);
+        assert_eq!(state.mode, Mode::Insert);
+        assert_eq!(state.editing, Some(Snowflake(7)));
+        assert_eq!(state.input.text(), "hello");
+        assert_eq!(state.selected, None);
+
+        apply(Action::Type('!'), &mut state, &cache);
+        assert_eq!(
+            apply(Action::Submit, &mut state, &cache),
+            Some(Effect::Edit {
+                channel_id: DM,
+                message_id: Snowflake(7),
+                text: "hello!".to_owned(),
+                protection: Protection::default(),
+            })
+        );
+        assert_eq!(state.editing, None);
+        assert_eq!(state.mode, Mode::Normal);
+        assert!(state.input.is_empty());
+    }
+
+    #[test]
+    fn only_our_own_messages_can_be_modified() {
+        let cache = with_mine_and_theirs();
+        let mut state = UiState::default();
+        select(&mut state, &cache, 8);
+
+        assert_eq!(apply(Action::Edit, &mut state, &cache), None);
+        assert_eq!(state.mode, Mode::Select, "still selecting");
+        assert_eq!(state.editing, None);
+        assert!(matches!(state.status, Some(crate::state::Status::Error(_))));
+    }
+
+    #[test]
+    fn a_draft_is_not_overwritten_by_a_modification() {
+        let cache = with_mine_and_theirs();
+        let mut state = UiState::default();
+        select(&mut state, &cache, 7);
+        state.input.set("draft".to_owned());
+
+        apply(Action::Edit, &mut state, &cache);
+        assert_eq!(state.editing, None);
+        assert_eq!(state.input.text(), "draft");
+    }
+
+    #[test]
+    fn escape_drops_a_modification_and_an_unchanged_one_sends_nothing() {
+        let cache = with_mine_and_theirs();
+        let mut state = UiState::default();
+        select(&mut state, &cache, 7);
+        apply(Action::Edit, &mut state, &cache);
+        apply(Action::Type('?'), &mut state, &cache);
+        apply(Action::Cancel, &mut state, &cache);
+        assert_eq!(state.editing, None);
+        assert_eq!(state.mode, Mode::Normal);
+        assert!(
+            state.input.is_empty(),
+            "the change must not become a new message"
+        );
+
+        select(&mut state, &cache, 7);
+        apply(Action::Edit, &mut state, &cache);
+        assert_eq!(apply(Action::Submit, &mut state, &cache), None);
+        assert_eq!(state.editing, None);
+        assert!(state.input.is_empty());
+    }
+
+    #[test]
+    fn a_message_cannot_be_emptied_by_modifying_it() {
+        let cache = with_mine_and_theirs();
+        let mut state = UiState::default();
+        select(&mut state, &cache, 7);
+        apply(Action::Edit, &mut state, &cache);
+        for _ in 0..5 {
+            apply(Action::Backspace, &mut state, &cache);
+        }
+        assert_eq!(apply(Action::Submit, &mut state, &cache), None);
+        assert_eq!(state.editing, Some(Snowflake(7)), "still rewriting");
     }
 
     #[test]

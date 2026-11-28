@@ -334,6 +334,9 @@ fn input_height(state: &UiState) -> u16 {
 /// "message", the message it answers, and the files that go with it.
 fn input_title(state: &UiState, cache: &Cache) -> String {
     let mut title = "message".to_owned();
+    if state.editing.is_some() {
+        title = "modify message".to_owned();
+    }
     let replied = state
         .current
         .zip(state.reply_to)

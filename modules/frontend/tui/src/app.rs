@@ -2,6 +2,7 @@
 
 use std::io;
 use std::sync::Arc;
+use std::time::Instant;
 
 use cord_core::{Client, ClientEvent};
 use cord_snippets::SnippetSet;
@@ -53,6 +54,10 @@ impl App {
     pub async fn run(&mut self, terminal: &mut DefaultTerminal) -> Exit {
         let mut keys = EventStream::new();
         loop {
+            let status_deadline = self
+                .state
+                .status_deadline()
+                .map(tokio::time::Instant::from_std);
             if let Err(error) = self.draw(terminal) {
                 return Exit::failure(format!("cannot draw: {error}"));
             }
@@ -66,6 +71,16 @@ impl App {
                         }
                         Err(error) => tracing::error!(%error, "task failed"),
                     }
+                    None
+                }
+                // Nothing else wakes the loop when the status line has to be cleared.
+                () = async {
+                    match status_deadline {
+                        Some(deadline) => tokio::time::sleep_until(deadline).await,
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    self.state.expire_status(Instant::now());
                     None
                 }
             };
@@ -114,6 +129,7 @@ impl App {
                 Some(action) => action::apply(action, &mut self.state, &cache),
                 None => {
                     self.state.pending_g = false;
+                    self.state.pending_delete = None;
                     None
                 }
             }

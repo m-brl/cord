@@ -64,6 +64,11 @@ pub fn sections() -> Vec<Section> {
                 ("j k / ↓ ↑", "older / newer message"),
                 ("gg G / Home End", "oldest / newest message"),
                 ("r", "reply to it (then write, insert mode)"),
+                (
+                    "m",
+                    "modify it, if it is yours (Enter saves, Esc drops the change)",
+                ),
+                ("x", "delete it, if it is yours (press x twice)"),
                 ("i", "details: author id, time, signature, attachments"),
                 ("d", "download the attachments (also in the details)"),
                 ("Enter", "decrypt / verify a PGP message, or hide it again"),

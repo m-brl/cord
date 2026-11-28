@@ -67,6 +67,8 @@ fn selecting(state: &UiState, code: KeyCode) -> Option<Action> {
         KeyCode::Char('G') | KeyCode::End => Action::Bottom,
         KeyCode::Home => Action::Top,
         KeyCode::Char('r') => Action::Reply,
+        KeyCode::Char('m') => Action::Edit,
+        KeyCode::Char('x') => Action::Delete,
         KeyCode::Char('i') => Action::ShowInfo,
         KeyCode::Char('d') => Action::Download,
         KeyCode::Enter => Action::Reveal,
@@ -184,8 +186,10 @@ mod tests {
         assert_eq!(map(&state, key(KeyCode::Up)), Some(Action::Up));
         assert_eq!(map(&state, key(KeyCode::Char('G'))), Some(Action::Bottom));
         assert_eq!(map(&state, key(KeyCode::Char('r'))), Some(Action::Reply));
+        assert_eq!(map(&state, key(KeyCode::Char('m'))), Some(Action::Edit));
+        assert_eq!(map(&state, key(KeyCode::Char('x'))), Some(Action::Delete));
         assert_eq!(map(&state, key(KeyCode::Esc)), Some(Action::Cancel));
-        assert_eq!(map(&state, key(KeyCode::Char('x'))), None, "no typing");
+        assert_eq!(map(&state, key(KeyCode::Char('z'))), None, "no typing");
         assert_eq!(map(&state, key(KeyCode::Char('g'))), Some(Action::PendingG));
         state.pending_g = true;
         assert_eq!(map(&state, key(KeyCode::Char('g'))), Some(Action::Top));
