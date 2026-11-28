@@ -10,7 +10,8 @@ use crate::read_state::deserialize_read_states;
 use crate::serde_util::null_as_default;
 use crate::{
     Channel, Guild, GuildMemberListUpdate, Member, Message, PartialMessage, Presence,
-    ReadStateEntry, Snowflake, User, VoiceState, channel::ThreadMember,
+    ReadStateEntry, ScheduledEvent, ScheduledEventUser, Snowflake, User, VoiceState,
+    channel::ThreadMember,
 };
 
 /// A dispatch event received from the gateway.
@@ -50,6 +51,17 @@ pub enum Event {
     /// A user joined, left, moved between or changed their setup in a voice channel.
     VoiceStateUpdate(Box<VoiceState>),
 
+    /// An event was announced in a guild.
+    ScheduledEventCreate(Box<ScheduledEvent>),
+    /// An event changed: renamed, rescheduled, started, finished, canceled…
+    ScheduledEventUpdate(Box<ScheduledEvent>),
+    /// An event was removed.
+    ScheduledEventDelete(Box<ScheduledEvent>),
+    /// Someone became interested in an event.
+    ScheduledEventUserAdd(ScheduledEventUser),
+    /// Someone stopped being interested in an event.
+    ScheduledEventUserRemove(ScheduledEventUser),
+
     /// Any dispatch not modelled above, or one that failed to decode.
     Unknown {
         name: String,
@@ -87,6 +99,11 @@ impl Event {
             Self::TypingStart(_) => "TYPING_START",
             Self::PresenceUpdate(_) => "PRESENCE_UPDATE",
             Self::VoiceStateUpdate(_) => "VOICE_STATE_UPDATE",
+            Self::ScheduledEventCreate(_) => "GUILD_SCHEDULED_EVENT_CREATE",
+            Self::ScheduledEventUpdate(_) => "GUILD_SCHEDULED_EVENT_UPDATE",
+            Self::ScheduledEventDelete(_) => "GUILD_SCHEDULED_EVENT_DELETE",
+            Self::ScheduledEventUserAdd(_) => "GUILD_SCHEDULED_EVENT_USER_ADD",
+            Self::ScheduledEventUserRemove(_) => "GUILD_SCHEDULED_EVENT_USER_REMOVE",
             Self::Unknown { name, .. } => name,
         }
     }

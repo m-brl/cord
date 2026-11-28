@@ -208,6 +208,30 @@ async fn ack_posts_null_token() {
 }
 
 #[tokio::test]
+async fn event_interest_is_put_then_deleted() {
+    let server = MockServer::start().await;
+    let (client, _) = client(&server);
+
+    for verb in ["PUT", "DELETE"] {
+        Mock::given(method(verb))
+            .and(path("/api/v9/guilds/10/scheduled-events/5/users/@me"))
+            .respond_with(ResponseTemplate::new(204))
+            .expect(1)
+            .mount(&server)
+            .await;
+    }
+
+    client
+        .set_event_interest(Snowflake(10), Snowflake(5), true)
+        .await
+        .unwrap();
+    client
+        .set_event_interest(Snowflake(10), Snowflake(5), false)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
 async fn set_status_patches_the_settings_proto() {
     let server = MockServer::start().await;
     let (client, _) = client(&server);

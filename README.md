@@ -13,6 +13,7 @@ A Discord **user-client** (not a bot) written in Rust: a small set of libraries 
 - **Discord markdown**: bold, italic, underline, strikethrough, inline code, code blocks, quotes and spoilers (hidden as `█`) are rendered, not shown as raw markers.
 - **Snippets**: `;shrug` in a message expands to text you defined (see below), and Tab completes the name while you write.
 - **Voice channels (read-only)**: the sidebar lists the voice and stage channels of a server with who is connected to each, and whether they are muted, deafened or sharing their screen. `cord` does not join voice or carry any audio.
+- **Server events**: an expanded server shows one line, `N events` (greyed out when there are none). Enter on it opens a window with the scheduled events of the server, soonest first, their start time (UTC) or `now`, and the details of the one under the cursor (place, interested, description). `l` there says you are interested in it (again to take it back; a green `✔ interested` marks yours). Events that are over or canceled disappear. You cannot create them.
 - **Local message cache**: recent messages are persisted in SQLite so they survive restarts.
 - **Optional behaviors**: message transformers that plug in without touching the core. The first one is OpenPGP encryption and signing of 1:1 DMs (see below).
 

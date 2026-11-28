@@ -13,6 +13,9 @@ pub fn map(state: &UiState, key: KeyEvent) -> Option<Action> {
     if state.help_open {
         return help_open(key.code);
     }
+    if state.events.is_some() {
+        return events_open(key.code);
+    }
     if state.info_open {
         return info_open(key.code);
     }
@@ -28,6 +31,18 @@ fn help_open(code: KeyCode) -> Option<Action> {
         KeyCode::Esc | KeyCode::Enter | KeyCode::Char('q' | '?') => Some(Action::CloseHelp),
         KeyCode::Char('j') | KeyCode::Down => Some(Action::Down),
         KeyCode::Char('k') | KeyCode::Up => Some(Action::Up),
+        _ => None,
+    }
+}
+
+fn events_open(code: KeyCode) -> Option<Action> {
+    match code {
+        KeyCode::Esc | KeyCode::Char('q' | 'h') | KeyCode::Left => Some(Action::CloseEvents),
+        KeyCode::Char('l') => Some(Action::Interested),
+        KeyCode::Char('j') | KeyCode::Down => Some(Action::Down),
+        KeyCode::Char('k') | KeyCode::Up => Some(Action::Up),
+        KeyCode::Char('g') | KeyCode::Home => Some(Action::Top),
+        KeyCode::Char('G') | KeyCode::End => Some(Action::Bottom),
         _ => None,
     }
 }
@@ -304,6 +319,27 @@ mod tests {
         assert_eq!(map(&state, key(KeyCode::Char('d'))), Some(Action::Download));
         assert_eq!(map(&state, key(KeyCode::Char('r'))), None);
         assert_eq!(map(&state, ctrl('c')), Some(Action::Quit));
+    }
+
+    #[test]
+    fn the_events_window_takes_the_keys() {
+        let state = UiState {
+            events: Some(crate::state::EventsWindow {
+                guild_id: cord_core::model::Snowflake(10),
+                cursor: 0,
+            }),
+            ..UiState::default()
+        };
+        let map = |c| map(&state, key(KeyCode::Char(c)));
+        assert_eq!(map('l'), Some(Action::Interested));
+        assert_eq!(map('j'), Some(Action::Down));
+        assert_eq!(map('k'), Some(Action::Up));
+        assert_eq!(map('q'), Some(Action::CloseEvents));
+        assert_eq!(map('i'), None, "nothing else gets through");
+        assert_eq!(
+            super::map(&state, key(KeyCode::Esc)),
+            Some(Action::CloseEvents)
+        );
     }
 
     #[test]

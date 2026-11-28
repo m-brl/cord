@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::serde_util::null_as_default;
-use crate::{Channel, Member, Role, Snowflake, VoiceState};
+use crate::{Channel, Member, Role, ScheduledEvent, Snowflake, VoiceState};
 
 /// A guild (server).
 ///
@@ -23,6 +23,8 @@ pub struct Guild {
     pub members: Vec<Member>,
     /// Who is connected to a voice channel, with `guild_id` filled in.
     pub voice_states: Vec<VoiceState>,
+    /// The events announced in the guild, with `guild_id` filled in.
+    pub scheduled_events: Vec<ScheduledEvent>,
 }
 
 #[derive(Deserialize)]
@@ -50,6 +52,8 @@ struct RawGuild {
     members: Vec<Member>,
     #[serde(default, deserialize_with = "null_as_default")]
     voice_states: Vec<VoiceState>,
+    #[serde(default, deserialize_with = "null_as_default")]
+    guild_scheduled_events: Vec<ScheduledEvent>,
 }
 
 #[derive(Deserialize, Default)]
@@ -91,6 +95,14 @@ impl From<RawGuild> for Guild {
                     state
                 })
                 .collect(),
+            scheduled_events: raw
+                .guild_scheduled_events
+                .into_iter()
+                .map(|mut event| {
+                    event.guild_id.get_or_insert(id);
+                    event
+                })
+                .collect(),
         }
     }
 }
@@ -127,6 +139,18 @@ mod tests {
         )
         .unwrap();
         assert_eq!(guild.voice_states[0].guild_id, Some(Snowflake(10)));
+    }
+
+    #[test]
+    fn scheduled_events_get_the_guild_they_are_in() {
+        let guild: Guild = serde_json::from_str(
+            r#"{"id":"10","guild_scheduled_events":[{"id":"5","name":"Game night"}]}"#,
+        )
+        .unwrap();
+        assert_eq!(guild.scheduled_events[0].guild_id, Some(Snowflake(10)));
+        let none: Guild =
+            serde_json::from_str(r#"{"id":"10","guild_scheduled_events":null}"#).unwrap();
+        assert!(none.scheduled_events.is_empty());
     }
 
     #[test]

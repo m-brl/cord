@@ -1,7 +1,7 @@
 //! Text and styled lines from cache data. Pure: never draws.
 
 use cord_core::cache::Cache;
-use cord_core::model::{Channel, ChannelType, Message, Snowflake, Status};
+use cord_core::model::{Channel, ChannelType, Message, ScheduledEvent, Snowflake, Status};
 use cord_gpg::{Armor, Authorship, armor};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
@@ -617,9 +617,97 @@ pub fn dm_name(cache: &Cache, channel: &Channel) -> String {
     }
 }
 
+/// The `YYYY-MM-DD` day of an ISO-8601 timestamp (UTC, as sent by Discord), if it has one.
+pub fn day(timestamp: &str) -> Option<&str> {
+    let day = timestamp.get(..10)?;
+    let bytes = day.as_bytes();
+    let shaped = bytes.iter().enumerate().all(|(i, b)| {
+        if matches!(i, 4 | 7) {
+            *b == b'-'
+        } else {
+            b.is_ascii_digit()
+        }
+    });
+    shaped.then_some(day)
+}
+
+/// The `YYYY-MM-DD` day (UTC) that `unix_secs` seconds after the epoch falls in.
+pub fn day_from_unix(unix_secs: u64) -> String {
+    // Civil-from-days, for the proleptic Gregorian calendar.
+    let days = i64::try_from(unix_secs / 86_400).unwrap_or(i64::MAX / 2) + 719_468;
+    let era = days.div_euclid(146_097);
+    let day_of_era = days.rem_euclid(146_097);
+    let year_of_era =
+        (day_of_era - day_of_era / 1_460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    let shifted_month = (5 * day_of_year + 2) / 153;
+    let day = day_of_year - (153 * shifted_month + 2) / 5 + 1;
+    let month = if shifted_month < 10 {
+        shifted_month + 3
+    } else {
+        shifted_month - 9
+    };
+    let year = year_of_era + era * 400 + i64::from(month <= 2);
+    format!("{year:04}-{month:02}-{day:02}")
+}
+
+/// The line that opens a new day in the messages: `── Today ──`, or the date.
+pub fn day_separator(day: &str, today: &str) -> Line<'static> {
+    let label = if day == today { "Today" } else { day };
+    Line::styled(format!("── {label} ──"), Style::new().fg(Color::DarkGray))
+}
+
 /// `HH:MM` from an ISO-8601 timestamp (UTC, as sent by Discord).
 fn time(timestamp: &str) -> &str {
     timestamp.get(11..16).unwrap_or("--:--")
+}
+
+/// `MM-DD HH:MM` from an ISO-8601 timestamp (UTC, as sent by Discord), `--` when there is
+/// none, or the text as it came when it is not a timestamp.
+pub fn event_time(timestamp: &str) -> String {
+    match (timestamp.get(5..10), timestamp.get(11..16)) {
+        (Some(date), Some(clock)) => format!("{date} {clock}"),
+        _ if timestamp.is_empty() => "--".to_owned(),
+        _ => timestamp.to_owned(),
+    }
+}
+
+/// What the events window says about the event under its cursor: where it takes place, when
+/// it ends, how many are interested, and its description.
+pub fn event_details(cache: &Cache, event: &ScheduledEvent) -> Vec<String> {
+    let place = match (event.location(), event.channel_id) {
+        (Some(location), _) => Some(location.to_owned()),
+        (None, Some(channel_id)) => Some(
+            cache
+                .channels()
+                .get(channel_id)
+                .and_then(|channel| channel.name.clone())
+                .map_or_else(|| channel_id.to_string(), |name| format!("#{name}")),
+        ),
+        (None, None) => None,
+    };
+    let mut lines = Vec::new();
+    lines.extend(place.map(|place| format!("where: {place}")));
+    lines.extend(
+        event
+            .scheduled_end_time
+            .as_deref()
+            .filter(|end| !end.is_empty())
+            .map(|end| format!("ends: {}", event_time(end))),
+    );
+    lines.extend(
+        event
+            .creator
+            .as_ref()
+            .map(|creator| format!("by: {}", creator.display_name())),
+    );
+    // No count in the payload means nobody has said so yet.
+    lines.push(format!("{} interested", event.user_count.unwrap_or(0)));
+    if let Some(description) = event.description.as_deref().filter(|d| !d.is_empty()) {
+        lines.push(String::new());
+        lines.extend(description.lines().map(str::to_owned));
+    }
+    lines
 }
 
 #[cfg(test)]
@@ -629,6 +717,81 @@ mod tests {
 
     fn text(line: &Line<'_>) -> String {
         line.spans.iter().map(|s| s.content.as_ref()).collect()
+    }
+
+    fn event(value: serde_json::Value) -> ScheduledEvent {
+        serde_json::from_value(value).unwrap()
+    }
+
+    #[test]
+    fn an_event_says_where_how_many_and_what() {
+        let cache = cache();
+        let voice = event(serde_json::json!({
+            "id": "1", "channel_id": GENERAL.to_string(), "user_count": 3,
+            "scheduled_end_time": "2026-12-03T22:00:00+00:00",
+            "description": "bring snacks\nand friends",
+        }));
+        assert_eq!(
+            event_details(&cache, &voice),
+            [
+                "where: #general",
+                "ends: 12-03 22:00",
+                "3 interested",
+                "",
+                "bring snacks",
+                "and friends",
+            ]
+        );
+    }
+
+    #[test]
+    fn an_external_event_shows_its_location_and_no_channel() {
+        let external = event(serde_json::json!({
+            "id": "1", "entity_type": 3, "entity_metadata": {"location": "Café du coin"},
+        }));
+        assert_eq!(
+            event_details(&cache(), &external),
+            ["where: Café du coin", "0 interested"]
+        );
+        assert_eq!(
+            event_details(&cache(), &event(serde_json::json!({"id": "1"}))),
+            ["0 interested"],
+            "the count is always there"
+        );
+    }
+
+    #[test]
+    fn an_event_time_is_the_day_and_the_clock() {
+        assert_eq!(event_time("2026-12-03T20:30:00+00:00"), "12-03 20:30");
+        assert_eq!(event_time(""), "--");
+        assert_eq!(event_time("soon"), "soon");
+    }
+
+    #[test]
+    fn a_day_is_read_from_a_timestamp() {
+        assert_eq!(day("2026-11-28T09:15:00.123000+00:00"), Some("2026-11-28"));
+        assert_eq!(day("soon"), None);
+        assert_eq!(day(""), None);
+    }
+
+    #[test]
+    fn a_day_comes_from_unix_seconds() {
+        assert_eq!(day_from_unix(0), "1970-01-01");
+        assert_eq!(day_from_unix(951_782_400), "2000-02-29");
+        assert_eq!(day_from_unix(1_798_415_999), "2026-12-27");
+        assert_eq!(day_from_unix(1_798_416_000), "2026-12-28");
+    }
+
+    #[test]
+    fn a_separator_says_today_or_the_date() {
+        assert_eq!(
+            text(&day_separator("2026-11-28", "2026-11-28")),
+            "── Today ──"
+        );
+        assert_eq!(
+            text(&day_separator("2026-11-27", "2026-11-28")),
+            "── 2026-11-27 ──"
+        );
     }
 
     #[test]

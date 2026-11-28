@@ -8,7 +8,7 @@ use cord_gpg::{Fingerprint, Protection};
 
 use crate::search::{self, Target};
 use crate::sidebar::{self, Entry};
-use crate::state::{Focus, History, Mode, Reveal, Subject, UiState};
+use crate::state::{EventsWindow, Focus, History, Mode, Reveal, Subject, UiState};
 use crate::{commands, complete, help, members, mentions, snippets};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -66,6 +66,10 @@ pub enum Action {
     ToggleMembers,
     /// Ctrl+V: attaches the files or the image of the clipboard.
     PasteClipboard,
+    /// `l` in the events window: interested in the event under the cursor (again, no more).
+    Interested,
+    /// Closes the events window.
+    CloseEvents,
 }
 
 /// Work for the network, run outside of the UI loop.
@@ -110,6 +114,13 @@ pub enum Effect {
         id: Snowflake,
         starred: bool,
     },
+    /// Says whether we are interested in an event; `name` is what the event is called.
+    SetInterest {
+        guild_id: Snowflake,
+        event_id: Snowflake,
+        name: String,
+        interested: bool,
+    },
     /// Links a user to a key of the local keyring; `name` is what the user is called.
     GpgLink {
         user_id: Snowflake,
@@ -128,6 +139,9 @@ pub fn apply(action: Action, state: &mut UiState, cache: &Cache) -> Option<Effec
     }
     if state.help_open {
         return help_action(action, state);
+    }
+    if state.events.is_some() {
+        return events_action(action, state, cache);
     }
     if state.info_open {
         return info_action(action, state, cache);
@@ -204,7 +218,7 @@ pub fn apply(action: Action, state: &mut UiState, cache: &Cache) -> Option<Effec
         Action::ToggleMembers => state.error("open a channel first"),
         Action::PasteClipboard => return paste_clipboard(state),
         Action::ShowHelp => state.open_help(),
-        Action::CloseHelp => {}
+        Action::CloseHelp | Action::CloseEvents | Action::Interested => {}
         Action::Complete if state.mode == Mode::Command => {
             complete::complete(&mut state.command, &mut state.completion);
         }
@@ -522,12 +536,48 @@ fn activate(state: &mut UiState, cache: &Cache) -> Option<Effect> {
             state.open(*id);
             Some(Effect::Open(*id))
         }
+        Entry::Events { guild_id, .. } => {
+            state.events = Some(EventsWindow {
+                guild_id: *guild_id,
+                cursor: 0,
+            });
+            None
+        }
         Entry::Header(_)
         | Entry::Category(_)
         | Entry::Forum(_)
         | Entry::Voice { .. }
         | Entry::VoiceUser { .. } => None,
     }
+}
+
+/// Keys while the events window is open: move over the events, say we are interested in
+/// one, close, or quit.
+fn events_action(action: Action, state: &mut UiState, cache: &Cache) -> Option<Effect> {
+    let window = state.events.as_mut()?;
+    let events = cache.scheduled_events().in_guild(window.guild_id);
+    let last = events.len().saturating_sub(1);
+    window.cursor = window.cursor.min(last);
+    match action {
+        Action::Quit => return Some(Effect::Quit),
+        Action::CloseEvents | Action::Cancel => state.events = None,
+        Action::Down => window.cursor = (window.cursor + 1).min(last),
+        Action::Up => window.cursor = window.cursor.saturating_sub(1),
+        Action::Top => window.cursor = 0,
+        Action::Bottom => window.cursor = last,
+        Action::Interested => {
+            let event = events.get(window.cursor)?;
+            let guild_id = window.guild_id;
+            return Some(Effect::SetInterest {
+                guild_id,
+                event_id: event.id,
+                name: event.name.clone(),
+                interested: !cache.scheduled_events().is_interested(event.id),
+            });
+        }
+        _ => {}
+    }
+    None
 }
 
 /// The members the cursor of the members window can stop on, in the open channel.
@@ -581,7 +631,8 @@ fn details_subject(state: &UiState, cache: &Cache) -> Option<Subject> {
                 | Entry::Category(_)
                 | Entry::Forum(_)
                 | Entry::Voice { .. }
-                | Entry::VoiceUser { .. } => None,
+                | Entry::VoiceUser { .. }
+                | Entry::Events { .. } => None,
             }
         }
     }
@@ -694,6 +745,131 @@ mod tests {
     use super::*;
     use crate::state::Viewport;
     use crate::test_support::{DM, GENERAL, GUILD, cache, message};
+
+    fn announce(cache: &mut Cache, id: u64, start: &str) {
+        use cord_core::cache::ApplyEvent;
+        let event = serde_json::json!({
+            "id": id.to_string(), "guild_id": GUILD.to_string(), "name": format!("event {id}"),
+            "scheduled_start_time": start, "status": 1,
+        });
+        cache.apply(&cord_core::model::Event::ScheduledEventCreate(Box::new(
+            serde_json::from_value(event).unwrap(),
+        )));
+    }
+
+    /// A state whose cursor is on the events row of the guild.
+    fn on_events_row(state: &mut UiState, cache: &Cache) {
+        state.expanded.insert(GUILD);
+        let entries = sidebar::entries(cache, &state.expanded, &state.starred);
+        state.cursor = entries
+            .iter()
+            .position(|e| matches!(e, Entry::Events { .. }))
+            .expect("the events row is listed");
+        state.focus = Focus::Sidebar;
+    }
+
+    #[test]
+    fn enter_on_the_events_row_opens_the_window() {
+        let mut cache = cache();
+        announce(&mut cache, 1, "2026-12-03T20:00:00+00:00");
+        let mut state = UiState::default();
+        on_events_row(&mut state, &cache);
+        assert_eq!(apply(Action::Activate, &mut state, &cache), None);
+        assert_eq!(
+            state.events,
+            Some(EventsWindow {
+                guild_id: GUILD,
+                cursor: 0
+            })
+        );
+    }
+
+    #[test]
+    fn the_cursor_skips_an_events_row_without_events() {
+        let cache = cache();
+        let mut state = UiState::default();
+        state.expanded.insert(GUILD);
+        let entries = sidebar::entries(&cache, &state.expanded, &state.starred);
+        let guild = entries
+            .iter()
+            .position(|e| matches!(e, Entry::Guild { .. }))
+            .unwrap();
+        state.cursor = guild;
+        state.focus = Focus::Sidebar;
+        apply(Action::Down, &mut state, &cache);
+        assert!(
+            !matches!(entries[state.cursor], Entry::Events { .. }),
+            "greyed out: the cursor goes over it"
+        );
+        assert!(state.events.is_none());
+    }
+
+    #[test]
+    fn the_events_window_moves_over_the_events_and_closes() {
+        let mut cache = cache();
+        announce(&mut cache, 1, "2026-12-05T20:00:00+00:00");
+        announce(&mut cache, 2, "2026-12-03T20:00:00+00:00");
+        let mut state = UiState::default();
+        on_events_row(&mut state, &cache);
+        apply(Action::Activate, &mut state, &cache);
+
+        apply(Action::Down, &mut state, &cache);
+        assert_eq!(state.events.map(|w| w.cursor), Some(1));
+        apply(Action::Down, &mut state, &cache);
+        assert_eq!(state.events.map(|w| w.cursor), Some(1), "stops at the last");
+        apply(Action::Up, &mut state, &cache);
+        assert_eq!(state.events.map(|w| w.cursor), Some(0));
+        assert_eq!(state.cursor, state.cursor, "the sidebar did not move");
+
+        apply(Action::Cancel, &mut state, &cache);
+        assert!(state.events.is_none());
+    }
+
+    #[test]
+    fn l_in_the_events_window_asks_to_be_interested_in_the_event_under_the_cursor() {
+        let mut cache = cache();
+        announce(&mut cache, 1, "2026-12-05T20:00:00+00:00");
+        announce(&mut cache, 2, "2026-12-03T20:00:00+00:00");
+        let mut state = UiState::default();
+        on_events_row(&mut state, &cache);
+        apply(Action::Activate, &mut state, &cache);
+        apply(Action::Down, &mut state, &cache);
+
+        assert_eq!(
+            apply(Action::Interested, &mut state, &cache),
+            Some(Effect::SetInterest {
+                guild_id: GUILD,
+                event_id: Snowflake(1),
+                name: "event 1".to_owned(),
+                interested: true,
+            })
+        );
+        assert!(state.events.is_some(), "the window stays open");
+    }
+
+    #[test]
+    fn l_again_takes_the_interest_back() {
+        use cord_core::cache::ApplyEvent;
+        let mut cache = cache();
+        announce(&mut cache, 1, "2026-12-05T20:00:00+00:00");
+        // We are user 1 (READY): the gateway says we became interested.
+        cache.apply(&cord_core::model::Event::ScheduledEventUserAdd(
+            serde_json::from_value(serde_json::json!({
+                "guild_scheduled_event_id": "1", "user_id": "1", "guild_id": "10",
+            }))
+            .unwrap(),
+        ));
+        let mut state = UiState::default();
+        on_events_row(&mut state, &cache);
+        apply(Action::Activate, &mut state, &cache);
+        assert!(matches!(
+            apply(Action::Interested, &mut state, &cache),
+            Some(Effect::SetInterest {
+                interested: false,
+                ..
+            })
+        ));
+    }
 
     #[test]
     fn members_panel_toggles_and_escape_closes_it_before_the_reply() {

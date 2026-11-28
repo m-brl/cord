@@ -5,6 +5,7 @@ mod member_list;
 mod message;
 mod presence;
 mod read_state;
+mod scheduled_event;
 mod user;
 mod voice;
 
@@ -15,5 +16,6 @@ pub use member_list::{MemberList, MemberListStore};
 pub use message::MessageStore;
 pub use presence::PresenceStore;
 pub use read_state::ReadStateStore;
+pub use scheduled_event::ScheduledEventStore;
 pub use user::UserStore;
 pub use voice::VoiceStateStore;

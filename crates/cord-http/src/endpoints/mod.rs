@@ -6,5 +6,6 @@ pub mod channels;
 pub mod guilds;
 pub mod messages;
 pub mod read_states;
+pub mod scheduled_events;
 pub mod settings;
 pub mod users;

@@ -40,6 +40,11 @@ pub fn decode(name: &str, raw: Box<RawValue>) -> Event {
         "TYPING_START" => parse(&raw).map(Event::TypingStart),
         "PRESENCE_UPDATE" => parse(&raw).map(Event::PresenceUpdate),
         "VOICE_STATE_UPDATE" => parse(&raw).map(Event::VoiceStateUpdate),
+        "GUILD_SCHEDULED_EVENT_CREATE" => parse(&raw).map(Event::ScheduledEventCreate),
+        "GUILD_SCHEDULED_EVENT_UPDATE" => parse(&raw).map(Event::ScheduledEventUpdate),
+        "GUILD_SCHEDULED_EVENT_DELETE" => parse(&raw).map(Event::ScheduledEventDelete),
+        "GUILD_SCHEDULED_EVENT_USER_ADD" => parse(&raw).map(Event::ScheduledEventUserAdd),
+        "GUILD_SCHEDULED_EVENT_USER_REMOVE" => parse(&raw).map(Event::ScheduledEventUserRemove),
         _ => {
             return Event::Unknown {
                 name: name.to_owned(),
@@ -78,6 +83,30 @@ mod tests {
             raw(r#"{"user_id":"7","guild_id":"10","channel_id":null}"#),
         );
         assert!(matches!(event, Event::VoiceStateUpdate(s) if s.user_id.get() == 7));
+    }
+
+    #[test]
+    fn decodes_the_scheduled_event_dispatches() {
+        let event = decode(
+            "GUILD_SCHEDULED_EVENT_CREATE",
+            raw(r#"{"id":"5","guild_id":"10","name":"Game night"}"#),
+        );
+        assert!(matches!(event, Event::ScheduledEventCreate(e) if e.id.get() == 5));
+        let event = decode(
+            "GUILD_SCHEDULED_EVENT_UPDATE",
+            raw(r#"{"id":"5","guild_id":"10","status":2}"#),
+        );
+        assert!(matches!(event, Event::ScheduledEventUpdate(e) if e.id.get() == 5));
+        let event = decode(
+            "GUILD_SCHEDULED_EVENT_DELETE",
+            raw(r#"{"id":"5","guild_id":"10"}"#),
+        );
+        assert!(matches!(event, Event::ScheduledEventDelete(e) if e.id.get() == 5));
+        let who = r#"{"guild_scheduled_event_id":"5","user_id":"7","guild_id":"10"}"#;
+        let event = decode("GUILD_SCHEDULED_EVENT_USER_ADD", raw(who));
+        assert!(matches!(event, Event::ScheduledEventUserAdd(w) if w.user_id.get() == 7));
+        let event = decode("GUILD_SCHEDULED_EVENT_USER_REMOVE", raw(who));
+        assert!(matches!(event, Event::ScheduledEventUserRemove(w) if w.user_id.get() == 7));
     }
 
     #[test]

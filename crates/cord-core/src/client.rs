@@ -244,6 +244,20 @@ impl Client {
         Ok(self.http.ack_message(channel_id, message_id).await?)
     }
 
+    /// Says whether the account is interested in a scheduled event. The gateway confirms
+    /// with GUILD_SCHEDULED_EVENT_USER_ADD / _REMOVE.
+    pub async fn set_event_interest(
+        &self,
+        guild_id: Snowflake,
+        event_id: Snowflake,
+        interested: bool,
+    ) -> Result<(), CoreError> {
+        Ok(self
+            .http
+            .set_event_interest(guild_id, event_id, interested)
+            .await?)
+    }
+
     /// Asks for typing, presence and thread events of a guild, plus the member list of
     /// the given channels — what the web client does when a guild is opened.
     pub async fn subscribe_guild(

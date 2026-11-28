@@ -45,6 +45,10 @@ pub fn sections() -> Vec<Section> {
                 ("M", "members of the channel: go there (again hides)"),
                 ("  in the members", "j k move, Enter opens the DM"),
                 (
+                    "  on N events",
+                    "Enter opens the events of the server: j k move, l interested, Esc closes",
+                ),
+                (
                     "Esc",
                     "close the members, then drop the reply being prepared",
                 ),

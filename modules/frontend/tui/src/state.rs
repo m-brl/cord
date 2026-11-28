@@ -211,6 +211,14 @@ pub enum Reveal {
     Failed(String),
 }
 
+/// The window that lists the events of a guild.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EventsWindow {
+    pub guild_id: Snowflake,
+    /// The event under the cursor, counted from the soonest.
+    pub cursor: usize,
+}
+
 #[derive(Debug, Default)]
 pub struct UiState {
     /// READY received: the cache is filled.
@@ -247,6 +255,8 @@ pub struct UiState {
     /// The member under the cursor of the members window, counted among the members only
     /// (headings are skipped).
     pub members_cursor: usize,
+    /// The events of a guild are listed over everything.
+    pub events: Option<EventsWindow>,
     /// The help panel is shown over everything.
     pub help_open: bool,
     /// Lines the help panel is scrolled by.

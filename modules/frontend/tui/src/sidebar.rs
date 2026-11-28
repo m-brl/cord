@@ -3,7 +3,7 @@
 use std::collections::BTreeSet;
 
 use cord_core::cache::Cache;
-use cord_core::model::{Channel, ChannelType, Guild, Snowflake};
+use cord_core::model::{Channel, ChannelType, Guild, ScheduledEventStatus, Snowflake};
 
 use crate::format;
 
@@ -50,6 +50,14 @@ pub enum Entry {
         /// Sharing their screen or their camera.
         live: bool,
     },
+    /// How many events the guild announces. Selectable when there are some: it opens the
+    /// window that lists them.
+    Events {
+        guild_id: Snowflake,
+        count: usize,
+        /// At least one is going on now.
+        live: bool,
+    },
     /// A thread, e.g. a post of the forum listed above it.
     Thread {
         id: Snowflake,
@@ -60,20 +68,24 @@ pub enum Entry {
 
 impl Entry {
     pub fn selectable(&self) -> bool {
-        !matches!(
-            self,
-            Self::Header(_)
-                | Self::Category(_)
-                | Self::Forum(_)
-                | Self::Voice { .. }
-                | Self::VoiceUser { .. }
-        )
+        match self {
+            Self::Events { count, .. } => *count > 0,
+            other => !matches!(
+                other,
+                Self::Header(_)
+                    | Self::Category(_)
+                    | Self::Forum(_)
+                    | Self::Voice { .. }
+                    | Self::VoiceUser { .. }
+            ),
+        }
     }
 }
 
 /// Starred conversations first, then the other private channels, then the other guilds;
-/// expanded guilds show their chat and voice channels, those outside of a category first,
-/// then each category in order. The people connected to a voice channel are listed under it.
+/// expanded guilds show how many events they announce, then their chat and voice channels,
+/// those outside of a category first, then each category in order. The people connected to
+/// a voice channel are listed under it.
 pub fn entries(cache: &Cache, expanded: &BTreeSet<Snowflake>, starred: &[Snowflake]) -> Vec<Entry> {
     let mut out = Vec::new();
 
@@ -136,8 +148,21 @@ fn push_guild(cache: &Cache, guild: &Guild, expanded: &BTreeSet<Snowflake>, out:
         marker: guild_marker(cache, &channels),
     });
     if is_expanded {
+        push_events(cache, guild.id, out);
         push_channels(cache, &channels, out);
     }
+}
+
+/// The line that counts the events of a guild; the window behind it lists them.
+fn push_events(cache: &Cache, guild_id: Snowflake, out: &mut Vec<Entry>) {
+    let events = cache.scheduled_events().in_guild(guild_id);
+    out.push(Entry::Events {
+        guild_id,
+        count: events.len(),
+        live: events
+            .iter()
+            .any(|event| event.status == ScheduledEventStatus::Active),
+    });
 }
 
 /// `channels` sorted by position, as [`cord_core::cache::Cache`] gives them.
@@ -382,7 +407,7 @@ mod tests {
         let cache = cache();
         let entries = entries(&cache, &BTreeSet::from([GUILD]), &[]);
         assert_eq!(
-            [&entries[4], &entries[6]],
+            [&entries[5], &entries[7]],
             [
                 &Entry::Channel {
                     id: GENERAL,
@@ -469,11 +494,88 @@ mod tests {
         assert!(entries.iter().all(|e| !matches!(e, Entry::Voice { .. })));
     }
 
+    fn announce(cache: &mut Cache, id: u64, start: &str, status: u8) {
+        let event = json!({
+            "id": id.to_string(),
+            "guild_id": "10",
+            "name": format!("event {id}"),
+            "scheduled_start_time": start,
+            "status": status,
+        });
+        cache.apply(&Event::ScheduledEventCreate(Box::new(
+            serde_json::from_value(event).unwrap(),
+        )));
+    }
+
+    fn events_row(cache: &Cache, expanded: &BTreeSet<Snowflake>) -> Vec<Entry> {
+        entries(cache, expanded, &[])
+            .into_iter()
+            .filter(|e| matches!(e, Entry::Events { .. }))
+            .collect()
+    }
+
+    #[test]
+    fn a_guild_counts_its_events_on_one_row() {
+        let mut cache = cache();
+        announce(&mut cache, 1, "2026-12-05T21:30:00+00:00", 1);
+        announce(&mut cache, 2, "2026-12-03T20:00:00+00:00", 1);
+
+        let all = entries(&cache, &BTreeSet::from([GUILD]), &[]);
+        let at = all
+            .iter()
+            .position(|e| matches!(e, Entry::Guild { id, .. } if *id == GUILD))
+            .expect("the guild is listed");
+        let row = Entry::Events {
+            guild_id: GUILD,
+            count: 2,
+            live: false,
+        };
+        assert_eq!(all[at + 1], row, "right under the guild");
+        assert!(row.selectable());
+        assert_eq!(events_row(&cache, &BTreeSet::from([GUILD])).len(), 1);
+    }
+
+    #[test]
+    fn the_row_knows_when_an_event_is_going_on() {
+        let mut cache = cache();
+        announce(&mut cache, 1, "2026-12-05T21:30:00+00:00", 1);
+        announce(&mut cache, 2, "2026-12-03T20:00:00+00:00", 2);
+        assert_eq!(
+            events_row(&cache, &BTreeSet::from([GUILD])),
+            [Entry::Events {
+                guild_id: GUILD,
+                count: 2,
+                live: true,
+            }]
+        );
+    }
+
+    #[test]
+    fn no_event_is_a_row_the_cursor_goes_over() {
+        let row = events_row(&cache(), &BTreeSet::from([GUILD]));
+        assert_eq!(
+            row,
+            [Entry::Events {
+                guild_id: GUILD,
+                count: 0,
+                live: false,
+            }]
+        );
+        assert!(!row[0].selectable());
+    }
+
+    #[test]
+    fn a_collapsed_guild_hides_its_events() {
+        let mut cache = cache();
+        announce(&mut cache, 1, "2026-12-05T21:30:00+00:00", 1);
+        assert!(events_row(&cache, &BTreeSet::new()).is_empty());
+    }
+
     #[test]
     fn joined_threads_hang_under_their_channel() {
         let entries = entries(&cache(), &BTreeSet::from([GUILD]), &[]);
         assert_eq!(
-            entries[5],
+            entries[6],
             Entry::Thread {
                 id: JOINED,
                 name: "side talk".to_owned(),
@@ -492,7 +594,7 @@ mod tests {
     fn forum_lists_its_threads() {
         let entries = entries(&cache(), &BTreeSet::from([GUILD]), &[]);
         assert_eq!(
-            entries[8..],
+            entries[9..],
             [
                 Entry::Forum("help".to_owned()),
                 Entry::Thread {
@@ -502,8 +604,8 @@ mod tests {
                 },
             ],
         );
-        assert!(!entries[8].selectable());
-        assert!(entries[9].selectable());
+        assert!(!entries[9].selectable());
+        assert!(entries[10].selectable());
     }
 
     #[test]
@@ -529,9 +631,9 @@ mod tests {
         assert_eq!(next(&entries, 1), Some(3), "over the Servers header");
         assert_eq!(previous(&entries, 3), Some(1));
         assert_eq!(previous(&entries, 1), Some(1));
-        assert_eq!(last(&entries), Some(9));
-        assert_eq!(next(&entries, 9), Some(9));
-        assert_eq!(clamp(&entries, 99), Some(9));
+        assert_eq!(last(&entries), Some(10));
+        assert_eq!(next(&entries, 10), Some(10));
+        assert_eq!(clamp(&entries, 99), Some(10));
         assert_eq!(clamp(&[], 0), None);
     }
 }

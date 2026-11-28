@@ -1,6 +1,7 @@
 //! Drawing. Reads the state and the cache; the only output is the frame.
 
 use cord_core::cache::Cache;
+use cord_core::model::ScheduledEventStatus;
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Position, Rect};
 use ratatui::style::{Color, Modifier, Style};
@@ -11,7 +12,7 @@ use crate::format;
 use crate::help;
 use crate::members::{self, Row};
 use crate::sidebar::{self, Entry, Marker};
-use crate::state::{Focus, History, Mode, Status, Subject, UiState, Viewport};
+use crate::state::{EventsWindow, Focus, History, Mode, Status, Subject, UiState, Viewport};
 
 const SIDEBAR_WIDTH: u16 = 28;
 const ACCENT: Color = Color::Cyan;
@@ -57,6 +58,9 @@ pub fn draw(frame: &mut Frame<'_>, state: &UiState, cache: &Cache) -> Viewport {
     draw_search_results(frame, main, status, state, cache);
     if state.members_open {
         draw_members(frame, frame.area(), state, cache);
+    }
+    if let Some(window) = state.events {
+        draw_events(frame, frame.area(), window, cache);
     }
     if state.info_open {
         // The last row stays free: it tells how a download went.
@@ -138,6 +142,7 @@ fn sidebar_item<'a>(entry: &'a Entry, state: &UiState) -> ListItem<'a> {
             deafened,
             live,
         } => voice_user(name, *muted, *deafened, *live),
+        Entry::Events { count, live, .. } => events_row(*count, *live),
         Entry::Thread { id, name, marker } => {
             named("     ↳ ", name, *marker, state.current == Some(*id))
         }
@@ -153,6 +158,23 @@ fn sidebar_item<'a>(entry: &'a Entry, state: &UiState) -> ListItem<'a> {
         } => named(if *expanded { "▾ " } else { "▸ " }, name, *marker, false),
     };
     ListItem::new(line)
+}
+
+/// How many events the guild announces: greyed out when there is none, green while one is
+/// going on.
+fn events_row(count: usize, live: bool) -> Line<'static> {
+    let label = match count {
+        0 => "   ◷ no events".to_owned(),
+        1 => "   ◷ 1 event".to_owned(),
+        n => format!("   ◷ {n} events"),
+    };
+    let colour = if live { Color::Green } else { Color::DarkGray };
+    let style = if count == 0 || live {
+        Style::new().fg(colour)
+    } else {
+        Style::new()
+    };
+    Line::styled(label, style)
 }
 
 /// Someone connected to a voice channel, with what is off: `deaf` says more than `muted`.
@@ -249,7 +271,22 @@ fn draw_messages(frame: &mut Frame<'_>, area: Rect, state: &UiState, cache: &Cac
     // Screen rows above the current message, and those of the selected one.
     let mut row = 0;
     let mut selected = None;
+    let today = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|since| format::day_from_unix(since.as_secs()))
+        .unwrap_or_default();
+    let mut last_day = None;
     for message in cache.messages().in_channel(channel_id) {
+        // A line of its own opens each new day.
+        let day = format::day(&message.timestamp);
+        if day.is_some() && day != last_day {
+            let separator = format::day_separator(day.unwrap_or_default(), &today);
+            row += Paragraph::new(separator.clone())
+                .wrap(Wrap { trim: false })
+                .line_count(inner.width);
+            lines.push(separator);
+            last_day = day;
+        }
         let mut message_lines =
             format::message_lines(cache, message, state.reveals.get(&message.id));
         let rows = Paragraph::new(message_lines.clone())
@@ -496,6 +533,84 @@ fn draw_members(frame: &mut Frame<'_>, screen: Rect, state: &UiState, cache: &Ca
     );
 }
 
+/// The events of a guild, soonest first, with the details of the one under the cursor.
+fn draw_events(frame: &mut Frame<'_>, screen: Rect, window: EventsWindow, cache: &Cache) {
+    let store = cache.scheduled_events();
+    let events = store.in_guild(window.guild_id);
+    let cursor = window.cursor.min(events.len().saturating_sub(1));
+    let mut lines: Vec<Line<'_>> = Vec::new();
+    let mut cursor_line = 0;
+    for (at, event) in events.iter().enumerate() {
+        let live = event.status == ScheduledEventStatus::Active;
+        let when = if live {
+            "now".to_owned()
+        } else {
+            format::event_time(&event.scheduled_start_time)
+        };
+        let here = at == cursor;
+        let mut spans = vec![Span::raw(format!(" {when:<11} {}", event.name))];
+        if store.is_interested(event.id) {
+            // Green like the badge of a verified signature; inverted on the cursor row,
+            // where green on the highlight would barely show.
+            let badge = if here {
+                Style::new().fg(Color::Black).bg(Color::Green)
+            } else {
+                Style::new().fg(Color::Green)
+            };
+            spans.push(Span::raw(" "));
+            spans.push(Span::styled(
+                "✔ interested",
+                badge.add_modifier(Modifier::BOLD),
+            ));
+        }
+        let line = Line::from(spans);
+        if here {
+            cursor_line = lines.len();
+            lines.push(line.style(Style::new().fg(Color::Black).bg(ACCENT)));
+        } else if live {
+            lines.push(line.style(Style::new().fg(Color::Green)));
+        } else {
+            lines.push(line);
+        }
+    }
+    if events.is_empty() {
+        lines.push(Line::styled(" no events", Style::new().fg(Color::DarkGray)));
+    }
+    let list_len = lines.len();
+    if let Some(event) = events.get(cursor) {
+        lines.push(Line::raw(""));
+        lines.extend(
+            format::event_details(cache, event)
+                .into_iter()
+                .map(|text| Line::styled(format!(" {text}"), Style::new().fg(Color::Gray))),
+        );
+    }
+    let width = INFO_WIDTH.min(screen.width);
+    let height = u16::try_from(lines.len() + 2)
+        .unwrap_or(u16::MAX)
+        .min(screen.height);
+    let area = Rect::new(
+        screen.x + (screen.width - width) / 2,
+        screen.y + (screen.height - height) / 2,
+        width,
+        height,
+    );
+    // Scrolls just enough for the event under the cursor to stay in view.
+    let inner = usize::from(height.saturating_sub(2));
+    let offset = if list_len > inner {
+        (cursor_line + 1).saturating_sub(inner)
+    } else {
+        0
+    };
+    frame.render_widget(Clear, area);
+    frame.render_widget(
+        Paragraph::new(lines)
+            .scroll((u16::try_from(offset).unwrap_or(u16::MAX), 0))
+            .block(panel("events - j k move, l interested, Esc closes", true)),
+        area,
+    );
+}
+
 /// Everything about the selected message, in a window over the screen.
 fn draw_info(frame: &mut Frame<'_>, screen: Rect, state: &UiState, cache: &Cache) {
     let message = state
@@ -728,10 +843,11 @@ mod tests {
         state.open(GENERAL);
 
         let (screen, viewport) = render(&state, &cache);
-        assert_eq!(viewport.max_scroll, 15);
+        // 20 messages plus the line that opens their day.
+        assert_eq!(viewport.max_scroll, 16);
         assert!(screen.contains("line 19") && !screen.contains("line 13"));
 
-        state.scroll = 15;
+        state.scroll = 16;
         let (screen, _) = render(&state, &cache);
         assert!(screen.contains("line 0") && !screen.contains("line 19"));
     }
@@ -785,13 +901,95 @@ mod tests {
         }
     }
 
+    fn with_events(cache: &mut Cache) {
+        use cord_core::cache::ApplyEvent;
+        for (id, start, status) in [
+            (1, "2026-12-05T21:30:00+00:00", 1),
+            (2, "2026-12-03T20:00:00+00:00", 2),
+        ] {
+            let event = serde_json::json!({
+                "id": id.to_string(), "guild_id": "10", "name": format!("event {id}"),
+                "scheduled_start_time": start, "status": status, "description": "bring snacks",
+            });
+            cache.apply(&cord_core::model::Event::ScheduledEventCreate(Box::new(
+                serde_json::from_value(event).unwrap(),
+            )));
+        }
+    }
+
+    #[test]
+    fn the_sidebar_counts_the_events_of_an_expanded_guild() {
+        let mut cache = cache();
+        let state = UiState {
+            expanded: [GUILD].into(),
+            ..UiState::default()
+        };
+        let (screen, _) = render_sized(&state, &cache, 100, 30);
+        assert!(screen.contains("no events"), "{screen}");
+        with_events(&mut cache);
+        let (screen, _) = render_sized(&state, &cache, 100, 30);
+        assert!(screen.contains("2 events"), "{screen}");
+    }
+
+    #[test]
+    fn the_events_window_lists_them_with_the_details_of_the_one_under_the_cursor() {
+        let mut cache = cache();
+        with_events(&mut cache);
+        let state = UiState {
+            events: Some(crate::state::EventsWindow {
+                guild_id: GUILD,
+                cursor: 1,
+            }),
+            ..UiState::default()
+        };
+        let (screen, _) = render_sized(&state, &cache, 100, 30);
+        for expected in [
+            "events - j k move, l interested",
+            "now",
+            "12-05 21:30",
+            "event 1",
+            "bring snacks",
+        ] {
+            assert!(
+                screen.contains(expected),
+                "missing {expected:?} in\n{screen}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_green_check_marks_the_events_we_are_interested_in() {
+        use cord_core::cache::ApplyEvent;
+        let mut cache = cache();
+        with_events(&mut cache);
+        cache.apply(&cord_core::model::Event::ScheduledEventUserAdd(
+            serde_json::from_value(serde_json::json!({
+                "guild_scheduled_event_id": "1", "user_id": "1", "guild_id": "10",
+            }))
+            .unwrap(),
+        ));
+        let state = UiState {
+            events: Some(crate::state::EventsWindow {
+                guild_id: GUILD,
+                cursor: 0,
+            }),
+            ..UiState::default()
+        };
+        let (screen, _) = render_sized(&state, &cache, 100, 30);
+        let marked: Vec<_> = screen.lines().filter(|l| l.contains('✔')).collect();
+        assert_eq!(marked.len(), 1, "{screen}");
+        assert!(marked[0].contains("event 1"), "{screen}");
+        assert!(marked[0].contains("✔ interested"), "{screen}");
+        assert!(!screen.contains("you too"));
+    }
+
     #[test]
     fn help_panel_lists_keys_and_commands() {
         let state = UiState {
             help_open: true,
             ..UiState::default()
         };
-        let (screen, _) = render_sized(&state, &cache(), 100, 46);
+        let (screen, _) = render_sized(&state, &cache(), 100, 50);
         for expected in [
             "help - Esc closes",
             "Normal mode",

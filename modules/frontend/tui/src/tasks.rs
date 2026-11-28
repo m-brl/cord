@@ -33,6 +33,11 @@ pub enum Outcome {
     Pasted(Vec<PathBuf>),
     /// The star was saved (or it was not: the error says so).
     StarSaved,
+    /// We are, or are no longer, interested in the event called `name`.
+    InterestSet {
+        name: String,
+        interested: bool,
+    },
     GpgLinked {
         name: String,
         fingerprint: Fingerprint,
@@ -130,6 +135,18 @@ pub async fn run(client: Arc<Client>, gpg: Gpg, effect: Effect) -> Outcome {
                 Err(error) => Outcome::Failed(error),
             }
         }
+        Effect::SetInterest {
+            guild_id,
+            event_id,
+            name,
+            interested,
+        } => match client
+            .set_event_interest(guild_id, event_id, interested)
+            .await
+        {
+            Ok(()) => Outcome::InterestSet { name, interested },
+            Err(error) => Outcome::Failed(error),
+        },
         Effect::SetStar { id, starred } => match client.state().set_starred(id, starred) {
             Ok(()) => Outcome::StarSaved,
             Err(error) => Outcome::Failed(error.into()),
@@ -309,6 +326,10 @@ pub fn apply(outcome: Outcome, state: &mut UiState, cache: &Cache) {
     match outcome {
         Outcome::Opened | Outcome::Sent | Outcome::StarSaved => {}
         Outcome::DmOpened(channel_id) => state.open(channel_id),
+        Outcome::InterestSet { name, interested } if interested => {
+            state.info(format!("interested in {name}"));
+        }
+        Outcome::InterestSet { name, .. } => state.info(format!("no longer interested in {name}")),
         Outcome::StatusSet { status, text } => {
             state.presence = Some(status);
             if let Some(text) = text {

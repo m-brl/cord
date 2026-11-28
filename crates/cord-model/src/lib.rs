@@ -12,6 +12,7 @@ pub mod message;
 pub mod presence;
 pub mod read_state;
 pub mod role;
+pub mod scheduled_event;
 mod serde_util;
 pub mod snowflake;
 pub mod user;
@@ -28,6 +29,10 @@ pub use message::{Attachment, Embed, Message, MessageReference, PartialMessage};
 pub use presence::{Activity, Presence, PresenceUser, Status};
 pub use read_state::ReadStateEntry;
 pub use role::Role;
+pub use scheduled_event::{
+    ScheduledEvent, ScheduledEventKind, ScheduledEventMetadata, ScheduledEventStatus,
+    ScheduledEventUser,
+};
 pub use snowflake::Snowflake;
 pub use user::User;
 pub use voice::VoiceState;
