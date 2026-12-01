@@ -38,6 +38,8 @@ pub struct Route {
     /// Path relative to the versioned API root, starting with `/`.
     pub path: String,
     pub query: Vec<(&'static str, String)>,
+    /// Headers this request carries on top of [`crate::DefaultHeaders`].
+    pub headers: Vec<(&'static str, String)>,
 }
 
 impl Route {
@@ -46,6 +48,7 @@ impl Route {
             method,
             path: path.into(),
             query: Vec::new(),
+            headers: Vec::new(),
         }
     }
 
@@ -73,6 +76,14 @@ impl Route {
     pub fn with_query(mut self, key: &'static str, value: Option<impl ToString>) -> Self {
         if let Some(v) = value {
             self.query.push((key, v.to_string()));
+        }
+        self
+    }
+
+    /// Adds a header when `value` is `Some`.
+    pub fn with_header(mut self, name: &'static str, value: Option<impl Into<String>>) -> Self {
+        if let Some(v) = value {
+            self.headers.push((name, v.into()));
         }
         self
     }

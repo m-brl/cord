@@ -1,4 +1,5 @@
-//! Request pipeline: headers → rate limiter → transport → status mapping → decode.
+//! Request pipeline: headers → rate limiter → transport → status mapping → decode, and
+//! one more send when a captcha challenge got solved.
 
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
@@ -8,7 +9,9 @@ use serde::{Deserialize, Serialize};
 use tokio::time::{Instant, sleep};
 
 use crate::ratelimit::{RateLimitHeaders, RateLimiter};
-use crate::{DefaultHeaders, HttpError, HttpRequest, HttpResponse, HttpTransport, Route};
+use crate::{
+    CaptchaSolver, DefaultHeaders, HttpError, HttpRequest, HttpResponse, HttpTransport, Route,
+};
 
 /// A serialized request body and its content type.
 #[derive(Debug, Clone)]
@@ -48,6 +51,7 @@ pub struct HttpClient {
     transport: Arc<dyn HttpTransport>,
     limiter: Mutex<RateLimiter>,
     max_retries: u32,
+    captcha_solver: Option<Arc<dyn CaptchaSolver>>,
 }
 
 impl HttpClient {
@@ -63,12 +67,20 @@ impl HttpClient {
             transport,
             limiter: Mutex::new(RateLimiter::new()),
             max_retries: 3,
+            captcha_solver: None,
         }
     }
 
     /// How many times a 429 is retried before giving up.
     pub fn with_max_retries(mut self, max_retries: u32) -> Self {
         self.max_retries = max_retries;
+        self
+    }
+
+    /// Who solves the captcha challenges Discord answers with. Without one, a challenge
+    /// is returned as [`HttpError::CaptchaRequired`].
+    pub fn with_captcha_solver(mut self, solver: Arc<dyn CaptchaSolver>) -> Self {
+        self.captcha_solver = Some(solver);
         self
     }
 
@@ -113,8 +125,29 @@ impl HttpClient {
         }
     }
 
-    /// Runs the pipeline and returns a successful response.
+    /// Runs the pipeline and returns a successful response. A captcha challenge goes to
+    /// the solver, if any, and the request is sent once more with the solution; a second
+    /// challenge is returned as is.
     async fn execute(&self, route: &Route, body: Option<Body>) -> Result<HttpResponse, HttpError> {
+        let challenge = match self.send(route, body.as_ref(), &[]).await {
+            Err(HttpError::CaptchaRequired(challenge)) => challenge,
+            other => return other,
+        };
+        let Some(solver) = &self.captcha_solver else {
+            return Err(HttpError::CaptchaRequired(challenge));
+        };
+        tracing::info!(path = %route.path, "captcha required, asking the solver");
+        let solution = solver.solve(&challenge).await?;
+        self.send(route, body.as_ref(), &solution.headers()).await
+    }
+
+    /// One send, with the 429 retries.
+    async fn send(
+        &self,
+        route: &Route,
+        body: Option<&Body>,
+        extra_headers: &[(&'static str, String)],
+    ) -> Result<HttpResponse, HttpError> {
         let key = route.bucket_key();
         let url = format!("{}{}", self.api_url, route.path_and_query());
         let mut attempts = 0;
@@ -122,14 +155,21 @@ impl HttpClient {
             self.wait_for_slot(&key).await;
 
             let mut headers = self.headers.to_vec();
-            if let Some(body) = &body {
+            headers.extend(
+                route
+                    .headers
+                    .iter()
+                    .chain(extra_headers)
+                    .map(|(name, value)| ((*name).to_owned(), value.clone())),
+            );
+            if let Some(body) = body {
                 headers.push(("Content-Type".to_owned(), body.content_type.clone()));
             }
             let request = HttpRequest {
                 method: route.method,
                 url: url.clone(),
                 headers,
-                body: body.as_ref().map(|b| b.bytes.clone()),
+                body: body.map(|b| b.bytes.clone()),
             };
             tracing::debug!(method = %route.method, path = %route.path, "api request");
             let response = self.transport.execute(request).await?;

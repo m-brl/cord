@@ -2,7 +2,7 @@
 
 use std::io;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use cord_core::{Client, ClientEvent};
 use cord_snippets::SnippetSet;
@@ -10,6 +10,7 @@ use crossterm::event::{Event as TermEvent, EventStream, KeyEventKind};
 use futures_util::StreamExt;
 use ratatui::DefaultTerminal;
 use tokio::sync::broadcast::{self, error::RecvError, error::TryRecvError};
+use tokio::sync::mpsc;
 use tokio::task::JoinSet;
 
 use crate::action::{self, Effect};
@@ -26,6 +27,14 @@ pub struct App {
     gpg: Gpg,
     state: UiState,
     tasks: JoinSet<Outcome>,
+    captcha: Option<CaptchaPages>,
+}
+
+/// Where the captcha pages are announced, and how long each one waits.
+#[derive(Debug)]
+pub struct CaptchaPages {
+    pub urls: mpsc::UnboundedReceiver<String>,
+    pub timeout: Duration,
 }
 
 impl App {
@@ -41,7 +50,14 @@ impl App {
             gpg,
             state,
             tasks: JoinSet::new(),
+            captcha: None,
         }
+    }
+
+    /// Shows in the status line where the captcha to solve is.
+    pub fn with_captcha_pages(mut self, pages: CaptchaPages) -> Self {
+        self.captcha = Some(pages);
+        self
     }
 
     /// Sends a desktop notification for the messages the policy lets through.
@@ -77,6 +93,14 @@ impl App {
                         }
                         Err(error) => tracing::error!(%error, "task failed"),
                     }
+                    None
+                }
+                url = next_captcha_url(&mut self.captcha) => {
+                    let timeout = self.captcha.as_ref().map_or(Duration::ZERO, |c| c.timeout);
+                    self.state.info_for(
+                        format!("Discord asks for a captcha: solve it in the browser ({url})"),
+                        timeout,
+                    );
                     None
                 }
                 // Nothing else wakes the loop when the status line has to be cleared.
@@ -186,4 +210,14 @@ impl App {
             };
         }
     }
+}
+
+/// The next captcha page to announce; never resolves without any.
+async fn next_captcha_url(captcha: &mut Option<CaptchaPages>) -> String {
+    if let Some(captcha) = captcha
+        && let Some(url) = captcha.urls.recv().await
+    {
+        return url;
+    }
+    std::future::pending().await
 }

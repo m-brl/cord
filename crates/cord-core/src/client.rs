@@ -9,7 +9,10 @@ use cord_gateway::payload::{
 };
 use cord_gateway::{GatewayError, GatewayHandle};
 use cord_http::{CreateMessage, GetMessages, HttpClient, Upload};
-use cord_model::{Channel, Event, Message, MessageReference, Snowflake, Status};
+use cord_identity::context_properties;
+use cord_model::{
+    Channel, Event, Guild, Invite, InviteCode, Message, MessageReference, Snowflake, Status,
+};
 use cord_state::StateDb;
 use tokio::sync::broadcast;
 use tokio::task::JoinHandle;
@@ -25,6 +28,9 @@ const DEFAULT_PAGE_LIMIT: u8 = 50;
 /// The Discord client only lets the latest page replace the stored messages when it
 /// has more than this many messages (a smaller one tells too little about the rest).
 const MIN_REPLACING_PAGE: u8 = 5;
+
+/// How many characters a guild name has, as Discord accepts it.
+const GUILD_NAME_CHARS: std::ops::RangeInclusive<usize> = 2..=100;
 
 /// A connected Discord client. Created by [`crate::ClientBuilder::connect`].
 #[derive(Debug)]
@@ -198,6 +204,49 @@ impl Client {
             .write()
             .apply(&Event::ChannelCreate(Box::new(channel.clone())));
         Ok(channel)
+    }
+
+    /// Joins the guild an invite leads to, the way the web client does: the invite is
+    /// resolved first, then accepted with the gateway session and where it was accepted
+    /// from. `invite` is a code or a link ending with one.
+    ///
+    /// The guild reaches the cache with the gateway's GUILD_CREATE. Discord may answer
+    /// with a captcha: it goes to the [`crate::ClientBuilder::captcha_solver`], or fails
+    /// with [`cord_http::HttpError::CaptchaRequired`] when there is none.
+    pub async fn join_guild(&self, invite: &str) -> Result<Invite, CoreError> {
+        let code = InviteCode::parse(invite)
+            .ok_or_else(|| CoreError::InvalidInput(format!("not an invite: {invite}")))?;
+        let resolved = self.http.get_invite(&code).await?;
+        let context = context_properties::join_guild(
+            resolved.guild.as_ref().map(|guild| guild.id.0),
+            resolved
+                .channel
+                .as_ref()
+                .map(|channel| (channel.id.0, channel.kind.into())),
+        );
+        let session_id = self.cache.read().users().session_id().map(str::to_owned);
+        let mut joined = self
+            .http
+            .accept_invite(&code, session_id.as_deref(), Some(context))
+            .await?;
+        // The answer can be terser than the resolved invite.
+        joined.guild = joined.guild.or(resolved.guild);
+        joined.channel = joined.channel.or(resolved.channel);
+        Ok(joined)
+    }
+
+    /// Creates a guild owned by the account, called `name` (trimmed). Discord gives it
+    /// its default channels; it reaches the cache with the gateway's GUILD_CREATE.
+    pub async fn create_guild(&self, name: &str) -> Result<Guild, CoreError> {
+        let name = name.trim();
+        if !GUILD_NAME_CHARS.contains(&name.chars().count()) {
+            return Err(CoreError::InvalidInput(format!(
+                "a server name has {} to {} characters",
+                GUILD_NAME_CHARS.start(),
+                GUILD_NAME_CHARS.end()
+            )));
+        }
+        Ok(self.http.create_guild(name).await?)
     }
 
     /// What to call when the user opens a conversation, before fetching its history.

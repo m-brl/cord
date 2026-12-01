@@ -6,6 +6,7 @@
 pub mod channel;
 pub mod event;
 pub mod guild;
+pub mod invite;
 pub mod member;
 pub mod member_list;
 pub mod message;
@@ -21,6 +22,7 @@ pub mod voice;
 pub use channel::{Channel, ChannelType, PermissionOverwrite, ThreadMember};
 pub use event::{Event, Ready, ReadySupplemental};
 pub use guild::Guild;
+pub use invite::{Invite, InviteCode, InviteGuild};
 pub use member::Member;
 pub use member_list::{
     GuildMemberListUpdate, ListedMember, MemberListGroup, MemberListItem, MemberListOp,

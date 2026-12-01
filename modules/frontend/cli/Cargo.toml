@@ -12,6 +12,7 @@ name = "cord-cli"
 path = "src/main.rs"
 
 [dependencies]
+cord-captcha-browser.workspace = true
 cord-core.workspace = true
 cord-gpg.workspace = true
 thiserror.workspace = true

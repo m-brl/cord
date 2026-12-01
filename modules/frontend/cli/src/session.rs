@@ -3,6 +3,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use cord_captcha_browser::BrowserSolver;
 use cord_core::gateway::CloseAction;
 use cord_core::model::Event;
 use cord_core::state::StateDb;
@@ -18,7 +19,11 @@ const READY_TIMEOUT: Duration = Duration::from_secs(30);
 /// Connects, waits for READY (the cache is then filled; and, for the commands that read
 /// the messages kept on disk, until they are back in it), runs the command, shuts down.
 pub async fn run(command: Command, state: Arc<StateDb>) -> Result<(), CliError> {
-    let (client, mut events) = ClientBuilder::new().state_db(state).connect().await?;
+    let (client, mut events) = ClientBuilder::new()
+        .state_db(state)
+        .captcha_solver(Arc::new(captcha_solver()))
+        .connect()
+        .await?;
     let ready = wait_ready(&mut events, command.needs_stored_messages()).await;
     let result = match ready {
         Ok(()) => commands::execute(command, &client).await,
@@ -62,4 +67,11 @@ async fn wait_ready(
     tokio::time::timeout(READY_TIMEOUT, wait)
         .await
         .map_err(|_| CliError::Session("timed out waiting for Discord".into()))?
+}
+
+/// Captchas are solved in the browser; the URL is printed too, for when it does not open.
+pub(crate) fn captcha_solver() -> BrowserSolver {
+    BrowserSolver::new().on_url(|url| {
+        eprintln!("Discord asks for a captcha: solve it in the browser page that opens ({url})");
+    })
 }

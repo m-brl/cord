@@ -13,6 +13,9 @@ pub enum HttpError {
     /// The action needs a solved captcha; retrying blindly will not help.
     #[error("captcha required")]
     CaptchaRequired(Box<Captcha>),
+    /// A captcha solver was asked, and could not get the challenge solved.
+    #[error("captcha not solved: {0}")]
+    CaptchaUnsolved(#[from] crate::CaptchaError),
     #[error("still rate limited after {attempts} attempts (retry after {retry_after:?})")]
     RateLimited {
         retry_after: Duration,

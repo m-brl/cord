@@ -315,9 +315,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "cord-captcha-browser"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "cord-http",
+ "serde_json",
+ "tokio",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
 name = "cord-cli"
 version = "0.1.0"
 dependencies = [
+ "cord-captcha-browser",
  "cord-core",
  "cord-gpg",
  "serde_json",
@@ -487,6 +500,7 @@ dependencies = [
 name = "cord-tui"
 version = "0.1.0"
 dependencies = [
+ "cord-captcha-browser",
  "cord-core",
  "cord-gpg",
  "cord-markdown",

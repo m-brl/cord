@@ -7,7 +7,7 @@ use cord_http::{
     StatusChange, Upload,
 };
 use cord_identity::{ClientProperties, UserAgent, super_properties};
-use cord_model::{Snowflake, Status};
+use cord_model::{InviteCode, Snowflake, Status};
 use serde_json::json;
 use wiremock::matchers::{body_partial_json, header, method, path, query_param};
 use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -318,4 +318,168 @@ async fn lists_the_users_interested_in_an_event() {
         .await
         .unwrap();
     assert_eq!(users, [Snowflake(4), Snowflake(8)]);
+}
+
+#[tokio::test]
+async fn resolves_and_accepts_an_invite() {
+    let server = MockServer::start().await;
+    let (client, _) = client(&server);
+    let invite = json!({"code": "abc", "guild": {"id": "10", "name": "Rust"}});
+
+    Mock::given(method("GET"))
+        .and(path("/api/v9/invites/abc"))
+        .and(query_param("with_counts", "true"))
+        .and(query_param("with_expiration", "true"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(&invite))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/api/v9/invites/abc"))
+        .and(header("x-context-properties", "ctx"))
+        .and(body_partial_json(json!({"session_id": "sess"})))
+        .respond_with(ResponseTemplate::new(200).set_body_json(&invite))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let code = InviteCode::parse("https://discord.gg/abc").unwrap();
+    let resolved = client.get_invite(&code).await.unwrap();
+    assert_eq!(resolved.target_name(), "Rust");
+    let joined = client
+        .accept_invite(&code, Some("sess"), Some("ctx".to_owned()))
+        .await
+        .unwrap();
+    assert_eq!(joined.guild.unwrap().id, Snowflake(10));
+}
+
+#[tokio::test]
+async fn creates_a_guild() {
+    let server = MockServer::start().await;
+    let (client, _) = client(&server);
+
+    Mock::given(method("POST"))
+        .and(path("/api/v9/guilds"))
+        .and(body_partial_json(
+            json!({"name": "My server", "icon": null, "channels": []}),
+        ))
+        .respond_with(
+            ResponseTemplate::new(201).set_body_json(json!({"id": "20", "name": "My server"})),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let guild = client.create_guild("My server").await.unwrap();
+    assert_eq!(
+        (guild.id, guild.name.as_str()),
+        (Snowflake(20), "My server")
+    );
+}
+
+/// Answers every challenge with a fixed key, and remembers the challenges it saw.
+#[derive(Debug, Default)]
+struct FakeSolver {
+    seen: std::sync::Mutex<Vec<cord_http::Captcha>>,
+}
+
+#[async_trait::async_trait]
+impl cord_http::CaptchaSolver for FakeSolver {
+    async fn solve(
+        &self,
+        challenge: &cord_http::Captcha,
+    ) -> Result<cord_http::CaptchaSolution, cord_http::CaptchaError> {
+        self.seen.lock().unwrap().push(challenge.clone());
+        Ok(cord_http::CaptchaSolution::for_challenge(
+            challenge,
+            "solved-key",
+        ))
+    }
+}
+
+fn captcha_body() -> serde_json::Value {
+    json!({
+        "captcha_key": ["captcha-required"],
+        "captcha_sitekey": "site",
+        "captcha_service": "hcaptcha",
+        "captcha_rqdata": "data",
+        "captcha_rqtoken": "rq",
+        "captcha_session_id": "sess"
+    })
+}
+
+#[tokio::test]
+async fn solved_captcha_retries_with_its_headers() {
+    let server = MockServer::start().await;
+    let solver = Arc::new(FakeSolver::default());
+    let (client, _) = client(&server);
+    let client = client.with_captcha_solver(solver.clone());
+
+    Mock::given(method("POST"))
+        .and(path("/api/v9/invites/abc"))
+        .and(header("x-captcha-key", "solved-key"))
+        .and(header("x-captcha-rqtoken", "rq"))
+        .and(header("x-captcha-session-id", "sess"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"code": "abc"})))
+        .expect(1)
+        .with_priority(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/api/v9/invites/abc"))
+        .respond_with(ResponseTemplate::new(400).set_body_json(captcha_body()))
+        .expect(1)
+        .with_priority(2)
+        .mount(&server)
+        .await;
+
+    let invite = client
+        .accept_invite(&InviteCode::parse("abc").unwrap(), None, None)
+        .await
+        .unwrap();
+    assert_eq!(invite.code, "abc");
+    let seen = solver.seen.lock().unwrap();
+    assert_eq!(seen.len(), 1);
+    assert_eq!(seen[0].captcha_rqdata.as_deref(), Some("data"));
+}
+
+#[tokio::test]
+async fn captcha_without_solver_is_an_error() {
+    let server = MockServer::start().await;
+    let (client, _) = client(&server);
+    Mock::given(method("POST"))
+        .and(path("/api/v9/invites/abc"))
+        .respond_with(ResponseTemplate::new(400).set_body_json(captcha_body()))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let error = client
+        .accept_invite(&InviteCode::parse("abc").unwrap(), None, None)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(error, HttpError::CaptchaRequired(c) if c.captcha_sitekey.as_deref() == Some("site"))
+    );
+}
+
+#[tokio::test]
+async fn second_captcha_is_not_solved_again() {
+    let server = MockServer::start().await;
+    let solver = Arc::new(FakeSolver::default());
+    let (client, _) = client(&server);
+    let client = client.with_captcha_solver(solver.clone());
+    Mock::given(method("POST"))
+        .and(path("/api/v9/invites/abc"))
+        .respond_with(ResponseTemplate::new(400).set_body_json(captcha_body()))
+        .expect(2)
+        .mount(&server)
+        .await;
+
+    let error = client
+        .accept_invite(&InviteCode::parse("abc").unwrap(), None, None)
+        .await
+        .unwrap_err();
+    assert!(matches!(error, HttpError::CaptchaRequired(_)));
+    assert_eq!(solver.seen.lock().unwrap().len(), 1);
 }

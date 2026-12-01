@@ -4,6 +4,7 @@
 pub mod auth;
 pub mod channels;
 pub mod guilds;
+pub mod invites;
 pub mod messages;
 pub mod read_states;
 pub mod scheduled_events;

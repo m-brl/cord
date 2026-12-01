@@ -87,6 +87,7 @@ fn ready_populates_every_store() {
     assert_eq!(cache.channels().private().len(), 1);
 
     assert_eq!(cache.users().current_user_id(), Some(ME));
+    assert_eq!(cache.users().session_id(), Some("s"));
     assert_eq!(cache.users().get(FRIEND).unwrap().display_name(), "Friend");
 
     assert_eq!(cache.display_name(Some(GUILD), ME), Some("MeNick"));

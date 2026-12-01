@@ -292,6 +292,8 @@ pub struct UiState {
     pub status: Option<Status>,
     /// When `status` was last shown, to clear it after `STATUS_TTL`.
     pub(crate) status_since: Option<Instant>,
+    /// How long `status` stays, when not `STATUS_TTL`.
+    pub(crate) status_ttl: Option<Duration>,
     /// Your own status; unknown until READY.
     pub presence: Option<Availability>,
     /// The text behind your status, if there is one (and it is known).
@@ -304,19 +306,26 @@ pub struct UiState {
 
 impl UiState {
     pub fn info(&mut self, text: impl Into<String>) {
-        self.set_status(Status::Info(text.into()));
+        self.set_status(Status::Info(text.into()), None);
     }
 
-    fn set_status(&mut self, status: Status) {
+    /// Like [`UiState::info`], for something that stays true for `ttl` unless replaced
+    /// (a captcha waiting to be solved).
+    pub fn info_for(&mut self, text: impl Into<String>, ttl: Duration) {
+        self.set_status(Status::Info(text.into()), Some(ttl));
+    }
+
+    fn set_status(&mut self, status: Status, ttl: Option<Duration>) {
         self.status = Some(status);
         self.status_since = Some(Instant::now());
+        self.status_ttl = ttl;
     }
 
     /// When the status line has to be cleared, if there is something in it.
     pub fn status_deadline(&self) -> Option<Instant> {
         self.status.as_ref()?;
         // A status set without `info`/`error` has no start: it expires from the first check.
-        Some(self.status_since.unwrap_or_else(Instant::now) + STATUS_TTL)
+        Some(self.status_since.unwrap_or_else(Instant::now) + self.status_ttl.unwrap_or(STATUS_TTL))
     }
 
     /// Clears the status line once `STATUS_TTL` has passed since it was shown.
@@ -327,6 +336,7 @@ impl UiState {
         {
             self.status = None;
             self.status_since = None;
+            self.status_ttl = None;
         }
     }
 
@@ -347,7 +357,7 @@ impl UiState {
     }
 
     pub fn error(&mut self, text: impl Into<String>) {
-        self.set_status(Status::Error(text.into()));
+        self.set_status(Status::Error(text.into()), None);
     }
 
     /// Shows a channel from its latest messages.
@@ -405,6 +415,22 @@ mod tests {
         state.expire_status(shown + STATUS_TTL);
         assert_eq!(state.status, None);
         assert_eq!(state.status_deadline(), None);
+    }
+
+    #[test]
+    fn a_status_can_stay_longer_until_replaced() {
+        let mut state = UiState::default();
+        let ttl = STATUS_TTL * 10;
+        state.info_for("captcha", ttl);
+        let shown = state.status_since.unwrap();
+        state.expire_status(shown + STATUS_TTL);
+        assert!(state.status.is_some());
+
+        // What replaces it has the usual delay again.
+        state.info("joined");
+        let shown = state.status_since.unwrap();
+        state.expire_status(shown + STATUS_TTL);
+        assert_eq!(state.status, None);
     }
 
     #[test]

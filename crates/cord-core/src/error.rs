@@ -22,6 +22,9 @@ pub enum CoreError {
     RemoteAuth(#[from] RemoteAuthError),
     #[error("local state: {0}")]
     State(#[from] StateError),
+    /// A command was given something it cannot use; nothing was sent.
+    #[error("{0}")]
+    InvalidInput(String),
     #[error("background task failed: {0}")]
     Task(String),
 }

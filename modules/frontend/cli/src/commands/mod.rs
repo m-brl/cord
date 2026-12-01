@@ -1,6 +1,7 @@
 //! The commands: one per invocation of the program.
 
 mod count;
+mod guild;
 mod search;
 
 use cord_core::Client;
@@ -15,6 +16,10 @@ pub enum Command {
         query: String,
         limit: usize,
     },
+    /// An invite code or link.
+    Join(String),
+    /// The name of the server to create.
+    Create(String),
 }
 
 impl Command {
@@ -28,6 +33,21 @@ impl Command {
                 Some(extra) => Err(CliError::Usage(format!("unexpected argument `{extra}`"))),
             },
             "search" => Self::parse_search(args),
+            "join" => match (args.next(), args.next()) {
+                (Some(invite), None) => Ok(Self::Join(invite)),
+                (None, _) => Err(CliError::Usage("join needs an invite".to_owned())),
+                (Some(_), Some(extra)) => {
+                    Err(CliError::Usage(format!("unexpected argument `{extra}`")))
+                }
+            },
+            // Every word is part of the name, as with `search`.
+            "create" => {
+                let name = args.collect::<Vec<_>>().join(" ");
+                if name.trim().is_empty() {
+                    return Err(CliError::Usage("create needs a name".to_owned()));
+                }
+                Ok(Self::Create(name))
+            }
             other => Err(CliError::Usage(format!("unknown command `{other}`"))),
         }
     }
@@ -66,6 +86,8 @@ pub async fn execute(command: Command, client: &Client) -> Result<(), CliError> 
     match command {
         Command::Count => count::run(client).await,
         Command::Search { query, limit } => search::run(client, &query, limit),
+        Command::Join(invite) => guild::join(client, &invite).await,
+        Command::Create(name) => guild::create(client, &name).await,
     }
 }
 
@@ -107,6 +129,22 @@ mod tests {
         assert!(parse(&["search", "?!"]).is_err(), "no word to look for");
         assert!(parse(&["search", "-n"]).is_err());
         assert!(parse(&["search", "-n", "many", "x"]).is_err());
+    }
+
+    #[test]
+    fn parses_join_and_create() {
+        assert_eq!(
+            parse(&["join", "discord.gg/abc"]).unwrap(),
+            Command::Join("discord.gg/abc".to_owned())
+        );
+        assert!(parse(&["join"]).is_err());
+        assert!(parse(&["join", "a", "b"]).is_err());
+        assert_eq!(
+            parse(&["create", "My", "server"]).unwrap(),
+            Command::Create("My server".to_owned())
+        );
+        assert!(parse(&["create"]).is_err());
+        assert!(parse(&["create", " "]).is_err());
     }
 
     #[test]

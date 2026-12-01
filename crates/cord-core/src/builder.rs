@@ -4,7 +4,7 @@ use cord_auth::TokenSource;
 use cord_behavior::{Behavior, BehaviorChain};
 use cord_cache::{Cache, MessageDb};
 use cord_gateway::{GatewayConfig, TungsteniteConnector, WsConnector};
-use cord_http::{DefaultHeaders, HttpClient, HttpTransport, ReqwestTransport};
+use cord_http::{CaptchaSolver, DefaultHeaders, HttpClient, HttpTransport, ReqwestTransport};
 use cord_identity::{BuildNumberSource, ClientProperties, DiscordEnv, UserAgent};
 use cord_state::StateDb;
 use secrecy::SecretString;
@@ -29,6 +29,7 @@ pub struct ClientBuilder {
     state_db: Option<Arc<StateDb>>,
     event_capacity: Option<usize>,
     behaviors: Vec<Arc<dyn Behavior>>,
+    captcha_solver: Option<Arc<dyn CaptchaSolver>>,
 }
 
 impl ClientBuilder {
@@ -111,6 +112,14 @@ impl ClientBuilder {
         self
     }
 
+    /// Who solves the captcha challenges Discord answers some requests with (joining a
+    /// server, a friend request…); the request is then sent again. Without one, they fail
+    /// with [`cord_http::HttpError::CaptchaRequired`].
+    pub fn captcha_solver(mut self, solver: Arc<dyn CaptchaSolver>) -> Self {
+        self.captcha_solver = Some(solver);
+        self
+    }
+
     /// Resolves the token and identity, then starts the gateway and the event pump.
     ///
     /// Returns as soon as the connection task is running; the returned receiver sees
@@ -143,7 +152,10 @@ impl ClientBuilder {
             None => Arc::new(ReqwestTransport::with_defaults()?),
         };
         let headers = DefaultHeaders::new(token.clone(), &properties, timezone, &env.web_origin);
-        let http = HttpClient::new(env.api_url(), headers, http_transport);
+        let mut http = HttpClient::new(env.api_url(), headers, http_transport);
+        if let Some(solver) = self.captcha_solver {
+            http = http.with_captcha_solver(solver);
+        }
 
         let connector = self.ws_connector.unwrap_or_else(|| {
             Arc::new(TungsteniteConnector::new(

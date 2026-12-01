@@ -44,6 +44,7 @@ Dependency layering (lower never depends on higher):
 Modules:
 
 - `modules/behavior/gpg` (`cord-gpg`) — OpenPGP encryption of 1:1 DMs, shells out to the `gpg` binary; SQLite `LinkStore` maps Discord users to key fingerprints.
+- `modules/captcha/browser` (`cord-captcha-browser`) — `CaptchaSolver` (trait in `cord-http`; `HttpClient` retries once with the solution) that serves the hCaptcha challenge on a one-off `127.0.0.1` page opened in the user's browser.
 - `modules/frontend/cli` — non-interactive, one command per invocation.
 - `modules/frontend/tui` — ratatui/crossterm UI (`state`, `action`, `keymap`, `ui`, `events`, `tasks`…). Frontends choose which behaviors to register on the `ClientBuilder`.
 

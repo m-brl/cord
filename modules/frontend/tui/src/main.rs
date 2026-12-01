@@ -41,11 +41,12 @@ mod ui;
 use std::process::ExitCode;
 use std::sync::Arc;
 
+use cord_captcha_browser::BrowserSolver;
 use cord_core::ClientBuilder;
 use cord_notify::DesktopNotifier;
 use cord_snippets::{SnippetSet, SnippetsBehavior};
 
-use crate::app::App;
+use crate::app::{App, CaptchaPages};
 use crate::gpg::Gpg;
 
 /// Kept in memory per channel: how far back the history can be scrolled.
@@ -82,10 +83,15 @@ async fn main() -> ExitCode {
     };
 
     // No token yet: log in by scanning a QR code or by pasting a token (this happens
-    // before the screen is taken).
-    if let Err(error) =
-        cord_core::ensure_token_or_paste(&state, |step| login::show(&step), login::paste_token())
-            .await
+    // before the screen is taken, so a captcha's page is announced there too).
+    let login_captcha = BrowserSolver::new().on_url(login::show_captcha);
+    if let Err(error) = cord_core::ensure_token_or_paste(
+        &state,
+        Some(Arc::new(login_captcha)),
+        |step| login::show(&step),
+        login::paste_token(),
+    )
+    .await
     {
         eprintln!("error: {error}");
         return ExitCode::FAILURE;
@@ -102,10 +108,20 @@ async fn main() -> ExitCode {
 
     // Behavioral modules are registered here. GPG is not one of them: it only acts when
     // asked (`:sign`, `:encrypt`, Enter on a message), see `tasks`.
+    // Captchas open in the browser; the status line says where, in case it does not.
+    let (captcha_urls, captcha_pages) = tokio::sync::mpsc::unbounded_channel();
+    let captcha_solver = BrowserSolver::new().on_url(move |url| {
+        let _ = captcha_urls.send(url.to_owned());
+    });
+    let captcha_pages = CaptchaPages {
+        urls: captcha_pages,
+        timeout: captcha_solver.timeout(),
+    };
     let builder = ClientBuilder::new()
         .state_db(state)
         .message_capacity(MESSAGE_CAPACITY)
-        .behavior(Arc::new(SnippetsBehavior::new(snippets.clone())));
+        .behavior(Arc::new(SnippetsBehavior::new(snippets.clone())))
+        .captcha_solver(Arc::new(captcha_solver));
 
     let (client, events) = match builder.connect().await {
         Ok(connected) => connected,
@@ -117,7 +133,8 @@ async fn main() -> ExitCode {
 
     let mut app = App::new(client, events, gpg)
         .with_snippets(snippets)
-        .with_notifier(Arc::new(DesktopNotifier::new("cord")));
+        .with_notifier(Arc::new(DesktopNotifier::new("cord")))
+        .with_captcha_pages(captcha_pages);
     let mut terminal = ratatui::init();
     // Pastes arrive as one event, not as typed keys: an empty one means an image.
     let _ = crossterm::execute!(std::io::stdout(), crossterm::event::EnableBracketedPaste);

@@ -140,6 +140,10 @@ pub enum Effect {
     },
     /// Asks which events of a guild we are already interested in.
     LoadInterest(Snowflake),
+    /// Joins the server an invite (a code or a link) leads to.
+    JoinGuild(String),
+    /// Creates a server of our own with this name.
+    CreateGuild(String),
     /// Links a user to a key of the local keyring; `name` is what the user is called.
     GpgLink {
         user_id: Snowflake,

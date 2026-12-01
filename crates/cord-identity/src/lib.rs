@@ -5,6 +5,7 @@
 
 pub mod build_number;
 pub mod capabilities;
+pub mod context_properties;
 pub mod env;
 pub mod properties;
 pub mod super_properties;

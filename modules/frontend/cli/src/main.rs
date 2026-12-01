@@ -5,6 +5,8 @@
 //! - `count`: loads the new messages into the cache (on disk, like the TUI) and prints
 //!   how many unread messages there are.
 //! - `search [-n <count>] <word>...`: prints the cached messages that contain the words.
+//! - `join <invite>`: joins the server an invite code or link leads to.
+//! - `create <name>...`: creates a server owned by the account.
 //!
 //! Logging is controlled by `RUST_LOG` (default `warn`).
 
@@ -14,10 +16,11 @@ mod logging;
 mod session;
 
 use std::process::ExitCode;
+use std::sync::Arc;
 
 use crate::commands::Command;
 
-const USAGE: &str = "usage: cord-cli <command>\n\ncommands:\n  count                          load new messages and print the number of unread ones\n  search [-n <count>] <word>...  print the cached messages containing the words, newest first";
+const USAGE: &str = "usage: cord-cli <command>\n\ncommands:\n  count                          load new messages and print the number of unread ones\n  search [-n <count>] <word>...  print the cached messages containing the words, newest first\n  join <invite>                  join the server an invite code or link leads to\n  create <name>...               create a server of your own";
 
 #[tokio::main]
 async fn main() -> ExitCode {
@@ -41,7 +44,10 @@ async fn main() -> ExitCode {
 
     // No token yet: log in by scanning a QR code.
     if let Err(error) =
-        cord_core::ensure_token(&state, |step| eprintln!("{}\n", step.describe())).await
+        cord_core::ensure_token(&state, Some(Arc::new(session::captcha_solver())), |step| {
+            eprintln!("{}\n", step.describe());
+        })
+        .await
     {
         eprintln!("error: {error}");
         return ExitCode::FAILURE;

@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use cord_core::cache::Cache;
-use cord_core::http::{GetMessages, Upload};
+use cord_core::http::{GetMessages, HttpError, Upload};
 use cord_core::model::{Snowflake, Status as Availability};
 use cord_core::{Client, CoreError};
 use cord_gpg::{DEFAULT_MAX_LEN, Fingerprint, GpgError, Protection, Revealed};
@@ -42,6 +42,15 @@ pub enum Outcome {
         name: String,
         interested: bool,
     },
+    /// We are in the server called `name`; `new_member` when we were not before.
+    GuildJoined {
+        name: String,
+        new_member: bool,
+    },
+    /// The invite was refused, or could not be read.
+    JoinFailed(CoreError),
+    /// The server called `name` was created; the gateway brings it to the sidebar.
+    GuildCreated(String),
     /// What we are interested in was read into the cache.
     InterestLoaded,
     GpgLinked {
@@ -185,6 +194,17 @@ pub async fn run(client: Arc<Client>, gpg: Gpg, effect: Effect) -> Outcome {
         },
         Effect::LoadInterest(guild_id) => match client.load_event_interest(guild_id).await {
             Ok(()) => Outcome::InterestLoaded,
+            Err(error) => Outcome::Failed(error),
+        },
+        Effect::JoinGuild(invite) => match client.join_guild(&invite).await {
+            Ok(joined) => Outcome::GuildJoined {
+                name: joined.target_name().to_owned(),
+                new_member: joined.new_member != Some(false),
+            },
+            Err(error) => Outcome::JoinFailed(error),
+        },
+        Effect::CreateGuild(name) => match client.create_guild(&name).await {
+            Ok(guild) => Outcome::GuildCreated(guild.name),
             Err(error) => Outcome::Failed(error),
         },
         Effect::SetStar { id, starred } => match client.state().set_starred(id, starred) {
@@ -398,6 +418,15 @@ pub fn apply(outcome: Outcome, state: &mut UiState, cache: &Cache) {
             state.info(format!("interested in {name}"));
         }
         Outcome::InterestSet { name, .. } => state.info(format!("no longer interested in {name}")),
+        Outcome::GuildJoined { name, new_member } if new_member => {
+            state.info(format!("joined {name}"));
+        }
+        Outcome::GuildJoined { name, .. } => state.info(format!("already in {name}")),
+        Outcome::JoinFailed(CoreError::Http(HttpError::CaptchaRequired(_))) => state.error(
+            "Discord wants a captcha solved to join, which cord cannot show: join from the official app",
+        ),
+        Outcome::JoinFailed(error) => state.error(format!("not joined: {error}")),
+        Outcome::GuildCreated(name) => state.info(format!("created {name}")),
         Outcome::StatusSet { status, text } => {
             state.presence = Some(status);
             if let Some(text) = text {

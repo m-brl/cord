@@ -99,6 +99,16 @@ pub fn show(step: &Step) {
     let _ = err.flush();
 }
 
+/// Tells where the captcha asked for after the scan can be solved.
+pub fn show_captcha(url: &str) {
+    let mut err = std::io::stderr();
+    let _ = write!(
+        err,
+        "\r\nDiscord asks for a captcha: solve it in the browser page that opens ({url})\r\n"
+    );
+    let _ = err.flush();
+}
+
 /// Waits for a token typed or pasted on the login screen. `None` when there is no terminal
 /// to type on: the QR code is then the only way in.
 ///

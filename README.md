@@ -8,7 +8,9 @@ A Discord **user-client** (not a bot) written in Rust: a small set of libraries 
 ## Features
 
 - **Terminal UI** (`cord-tui`): vim-style modal interface (normal / insert / select / search modes) with a server and DM sidebar, message view, member list, replies, file attachments (including pasting a file or image from the clipboard), status and custom status, pinned servers, and a built-in help panel (`?`). `/` searches people (`@`), channels (`#`), servers (`*`) and, with `"`, the cached messages.
-- **Command line** (`cord-cli`): non-interactive, one command per invocation. `count` loads new messages and prints the number of unread ones; `search [-n <count>] <word>...` prints the cached messages that contain the words, newest first.
+- **Command line** (`cord-cli`): non-interactive, one command per invocation. `count` loads new messages and prints the number of unread ones; `search [-n <count>] <word>...` prints the cached messages that contain the words, newest first; `join <invite>` and `create <name>...` work like the TUI commands below.
+- **Joining and creating servers**: `:join <invite>` joins the server an invite leads to (a code, or a link such as `https://discord.gg/abc`), the way the web client does. Discord sometimes answers a join with a captcha: see **Captchas** below. `:create <name>` creates a server you own, with Discord's default channels. The new server shows up in the sidebar as soon as the gateway announces it.
+- **Captchas**: when Discord asks for a captcha (logging in with the QR code, joining a server, a friend request…), a local page with the challenge opens in your browser (`xdg-open`). Solve it there and the request goes through. The page's address is also shown in the status line (TUI) or on stderr (CLI), in case the browser does not open.
 - **QR-code login**: with no stored token, the frontends start the remote-auth flow and show a QR code to scan with the Discord mobile app.
 - **Discord markdown**: bold, italic, underline, strikethrough, inline code, code blocks, quotes and spoilers (hidden as `█`) are rendered, not shown as raw markers.
 - **Snippets**: `;shrug` in a message expands to text you defined (see below), and Tab completes the name while you write.
@@ -83,7 +85,7 @@ The project is a Cargo workspace. Lower layers never depend on higher ones.
 | `cord-auth` | `TokenSource` trait: where the token comes from (file, environment, ...). |
 | `cord-remote-auth` | QR-code login (remote-auth gateway and RSA key). Emits steps for the caller to display. |
 | `cord-gateway` | WebSocket connection, built from small pure state machines (heartbeat, session, reconnect, close codes, inflate, decoder) orchestrated over a swappable transport. |
-| `cord-http` | REST client: rate limiting, headers, transport, and typed endpoints, one file per area. |
+| `cord-http` | REST client: rate limiting, headers, transport, and typed endpoints, one file per area. A `CaptchaSolver`, when given one, gets the captcha challenges, and the request is sent again with the solution. |
 | `cord-cache` | State rebuilt from gateway events, one store per entity, plus the SQLite message database. |
 | `cord-behavior` | `Behavior` trait: transforms message text on the way out (before send) and on the way in (before cache and UI). |
 | `cord-state` | What cord remembers on this machine: the login token and the starred conversations (`state.db`, readable by its owner only). |
@@ -94,6 +96,7 @@ On top of the core:
 - `modules/behavior/gpg` (`cord-gpg`): OpenPGP behavior described above.
 - `modules/behavior/snippets` (`cord-snippets`): `;name` snippet expansion in outgoing messages.
 - `modules/behavior/markdown` (`cord-markdown`): a pure parser for Discord's markdown dialect (`__underline__`, `||spoiler||`, `>>>` quotes…) into an AST that frontends render.
+- `modules/captcha/browser` (`cord-captcha-browser`): a `CaptchaSolver` that serves the challenge on a one-off `127.0.0.1` page and opens it in the browser.
 - `modules/frontend/tui` (`cord-tui`): the ratatui/crossterm interface.
 - `modules/frontend/cli` (`cord-cli`): the one-shot command-line frontend.
 

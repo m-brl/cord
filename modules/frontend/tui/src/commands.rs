@@ -20,6 +20,8 @@ pub enum Kind {
     Status,
     Custom,
     Star,
+    Join,
+    Create,
     Gpg,
     Sign,
     Encrypt,
@@ -91,6 +93,20 @@ pub const ALL: &[Command] = &[
         summary: "pin the selected server or DM at the top of the sidebar, or unpin it",
     },
     Command {
+        kind: Kind::Join,
+        name: "join",
+        aliases: &[],
+        args: "<invite>",
+        summary: "join a server from an invite code or link",
+    },
+    Command {
+        kind: Kind::Create,
+        name: "create",
+        aliases: &[],
+        args: "<name>",
+        summary: "create a server of your own called <name>",
+    },
+    Command {
         kind: Kind::Gpg,
         name: "gpg",
         aliases: &[],
@@ -159,6 +175,8 @@ pub fn run(line: &str, state: &mut UiState, cache: &Cache) -> Option<Effect> {
         Kind::Status => return status(state, argument),
         Kind::Custom => return custom(state, argument),
         Kind::Star => return star(state, argument, cache),
+        Kind::Join => return join(state, argument),
+        Kind::Create => return create(state, argument),
         Kind::Gpg => return gpg(state, argument, cache),
         Kind::Sign => protect(state, argument, Protect::Sign),
         Kind::Encrypt => protect(state, argument, Protect::Encrypt),
@@ -243,6 +261,24 @@ fn custom(state: &mut UiState, argument: &str) -> Option<Effect> {
         status,
         text: Some(text),
     })
+}
+
+/// `:join <invite>` joins the server an invite code or link leads to.
+fn join(state: &mut UiState, argument: &str) -> Option<Effect> {
+    if argument.is_empty() || argument.contains(char::is_whitespace) {
+        state.error("usage: :join <invite code or link>");
+        return None;
+    }
+    Some(Effect::JoinGuild(argument.to_owned()))
+}
+
+/// `:create <name>` creates a server owned by the account; the name may hold spaces.
+fn create(state: &mut UiState, argument: &str) -> Option<Effect> {
+    if argument.is_empty() {
+        state.error("usage: :create <name>");
+        return None;
+    }
+    Some(Effect::CreateGuild(argument.to_owned()))
 }
 
 /// `:star` pins the server or DM under the sidebar cursor at the top of the sidebar, or
@@ -773,5 +809,24 @@ mod tests {
         run("sign now", &mut state, &cache);
         assert!(state.protection.is_none(), "no argument is taken");
         assert!(matches!(state.status, Some(crate::state::Status::Error(_))));
+    }
+
+    #[test]
+    fn join_and_create_ask_for_the_server() {
+        let cache = Cache::default();
+        let mut state = UiState::default();
+        assert_eq!(
+            run("join https://discord.gg/abc", &mut state, &cache),
+            Some(Effect::JoinGuild("https://discord.gg/abc".to_owned()))
+        );
+        assert_eq!(
+            run("create  My server ", &mut state, &cache),
+            Some(Effect::CreateGuild("My server".to_owned()))
+        );
+        for line in ["join", "join a b", "create"] {
+            state.status = None;
+            assert_eq!(run(line, &mut state, &cache), None, "{line}");
+            assert!(matches!(state.status, Some(crate::state::Status::Error(_))));
+        }
     }
 }

@@ -12,7 +12,7 @@ use cord_core::gateway::{GatewayError, WsConnector, WsMessage, WsTransport};
 use cord_core::http::{HttpError, HttpRequest, HttpResponse, HttpTransport};
 use cord_core::identity::StaticBuildNumber;
 use cord_core::model::{ChannelType, Event, Snowflake};
-use cord_core::{ClientBuilder, ClientEvent};
+use cord_core::{ClientBuilder, ClientEvent, CoreError};
 use serde_json::{Value, json};
 use tokio::sync::{broadcast, mpsc};
 use tokio::time::timeout;
@@ -463,6 +463,95 @@ async fn behaviors_see_dm_recipients_and_author() {
             },
         ]
     );
+
+    client.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn joins_through_an_invite_and_creates_guilds() {
+    let (accepted_tx, mut accepted) = mpsc::unbounded_channel();
+    // One body for every request: an invite, which is also a guild (`id`, `name`).
+    let http = Arc::new(RecordingHttp {
+        body: json!({
+            "id": "20", "name": "My server",
+            "code": "abc",
+            "guild": {"id": "10", "name": "Rust"},
+            "channel": {"id": "11", "type": 0, "name": "general"}
+        }),
+        requests: Mutex::new(Vec::new()),
+    });
+    let (client, mut events) = ClientBuilder::new()
+        .state_db(Arc::new(
+            cord_core::state::StateDb::open_in_memory().unwrap(),
+        ))
+        .token_source(Arc::new(FixedToken))
+        .message_db(Arc::new(MessageDb::open_in_memory().unwrap()))
+        .build_number_source(Arc::new(StaticBuildNumber(4242)))
+        .ws_connector(Arc::new(MemoryConnector {
+            accepted: accepted_tx,
+        }))
+        .http_transport(http.clone())
+        .connect()
+        .await
+        .unwrap();
+
+    let mut server = timeout(Duration::from_secs(5), accepted.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    server.send(json!({"op": 10, "d": {"heartbeat_interval": 45000}}));
+    assert_eq!(server.recv().await["op"], 2);
+    server.send(json!({"op": 0, "s": 1, "t": "READY", "d": {
+        "v": 9, "user": {"id": "1", "username": "me"}, "session_id": "sess"
+    }}));
+    while !matches!(next_event(&mut events).await, ClientEvent::Dispatch(_)) {}
+
+    let joined = client
+        .join_guild("https://discord.gg/abc?event=5")
+        .await
+        .unwrap();
+    assert_eq!(joined.target_name(), "Rust");
+    {
+        let requests = http.requests.lock().unwrap();
+        assert_eq!(requests.len(), 2, "resolved, then accepted");
+        assert!(
+            requests[0]
+                .url
+                .starts_with("https://discord.com/api/v9/invites/abc?")
+        );
+        let accept = &requests[1];
+        assert_eq!(accept.url, "https://discord.com/api/v9/invites/abc");
+        let body: Value = serde_json::from_slice(accept.body.as_ref().unwrap()).unwrap();
+        assert_eq!(body, json!({"session_id": "sess"}));
+        let headers: HashMap<_, _> = accept.headers.iter().cloned().collect();
+        assert_eq!(
+            headers["X-Context-Properties"],
+            cord_core::identity::context_properties::join_guild(Some(10), Some((11, 0)))
+        );
+    }
+
+    for refused in ["", "a b", "https://discord.gg/"] {
+        assert!(matches!(
+            client.join_guild(refused).await,
+            Err(CoreError::InvalidInput(_))
+        ));
+    }
+    for refused in ["", " x ", &"x".repeat(101)] {
+        assert!(matches!(
+            client.create_guild(refused).await,
+            Err(CoreError::InvalidInput(_))
+        ));
+    }
+    assert_eq!(http.requests.lock().unwrap().len(), 2, "nothing sent");
+
+    let created = client.create_guild("  My server ").await.unwrap();
+    assert_eq!(created.id, Snowflake(20));
+    {
+        let requests = http.requests.lock().unwrap();
+        assert_eq!(requests[2].url, "https://discord.com/api/v9/guilds");
+        let body: Value = serde_json::from_slice(requests[2].body.as_ref().unwrap()).unwrap();
+        assert_eq!(body["name"], "My server");
+    }
 
     client.shutdown().await.unwrap();
 }
